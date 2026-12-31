@@ -3,7 +3,6 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  ALL_ISSUE_STATUSES,
   auth,
   buildFirestoreErrorInfo,
   db,
@@ -12,19 +11,11 @@ import {
 import { signOut, onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
-  addDoc,
   getDocs,
-  getDoc,
   query,
   where,
-  orderBy,
-  serverTimestamp,
-  doc,
-  updateDoc,
-  setDoc,
-  deleteDoc,
 } from 'firebase/firestore';
-import { logSecurityEvent } from '@/lib/audit';
+import { authHeaders, readPortalRole } from '@/lib/client-auth';
 import { LanguageSelector, useLanguage } from '@/lib/LanguageContext';
 import {
   LogOut,
@@ -65,9 +56,8 @@ import {
   Bell,
 } from 'lucide-react';
 import { StatusDot, SeverityDot } from '@/components/StatusIndicator';
-import { uploadComplaintImageToStorage } from '@/lib/storage';
+import { hydrateIssueEvidence } from '@/lib/storage';
 import {
-  createNotification,
   fetchUserNotifications,
   markNotificationRead,
   registerFcmPushToken,
@@ -164,6 +154,7 @@ interface IssueReport {
     no: number;
   };
   isDisputed?: boolean;
+  communityDisputed?: boolean;
 }
 
 function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -205,6 +196,7 @@ export default function CitizenDashboard() {
   const [imageMime, setImageMime] = useState<string>('image/jpeg');
   const [analyzingImage, setAnalyzingImage] = useState(false);
   const [aiResult, setAiResult] = useState<AIAnalysis | null>(null);
+  const [analysisId, setAnalysisId] = useState<string | null>(null);
 
   // Editable Form Fields
   const [title, setTitle] = useState('');
@@ -290,6 +282,8 @@ export default function CitizenDashboard() {
   // Community Resolution Verification Voting State
   const [voteOption, setVoteOption] = useState<'yes' | 'no' | null>(null);
   const [voteComment, setVoteComment] = useState('');
+  const reportRequestId = useRef<string | null>(null);
+  const analysisRequest = useRef(0);
   const [submittingVote, setSubmittingVote] = useState(false);
   const [voteSuccessMessage, setVoteSuccessMessage] = useState<string | null>(null);
 
@@ -299,72 +293,14 @@ export default function CitizenDashboard() {
     setVoteSuccessMessage(null);
 
     try {
-      let distKm: number | undefined = undefined;
-      if (location.latitude && selectedReportDetail.location?.latitude) {
-        distKm = calculateDistanceKm(
-          location.latitude,
-          location.longitude!,
-          selectedReportDetail.location.latitude,
-          selectedReportDetail.location.longitude!
-        );
-      }
-
-      const newVote: CommunityVote = {
-        userId: user?.uid || 'anon',
-        userEmail: user?.email || 'citizen@civic.org',
-        vote: voteOption,
-        comment: voteComment.trim(),
-        createdAt: new Date().toISOString(),
-      };
-
-      if (distKm !== undefined && !isNaN(distKm)) {
-        newVote.distanceKm = distKm;
-      }
-
-      const existingVotes = selectedReportDetail.communityVotes || [];
-      const filteredVotes = existingVotes.filter((v) => v.userId !== user?.uid);
-      const updatedVotes = [...filteredVotes, newVote];
-
-      const yesCount = updatedVotes.filter((v) => v.vote === 'yes').length;
-      const noCount = updatedVotes.filter((v) => v.vote === 'no').length;
-      const isDisputed = noCount >= 2 && noCount >= yesCount;
-
-      // Record supplementary vote ONLY — never alters official RVE status or outcome
-      await updateDoc(doc(db, 'issues', selectedReportDetail.id), {
-        communityVotes: updatedVotes,
-        voteStats: { yes: yesCount, no: noCount },
-        isDisputed: isDisputed,
-      });
-
-      await addDoc(collection(db, 'communityVerifications'), {
-        complaintId: selectedReportDetail.id,
-        ticketId: selectedReportDetail.ticketId,
-        userId: user?.uid || 'anon',
-        userEmail: user?.email || 'citizen@civic.org',
-        vote: voteOption,
-        comment: voteComment.trim(),
-        distanceKm: distKm ?? null,
-        createdAt: new Date().toISOString(),
-      }).catch(() => {});
-
-      // Award +5 Karma points to the voting citizen
-      if (user?.uid) {
-        try {
-          await setDoc(doc(db, 'users', user.uid), { karmaPoints: 105 }, { merge: true });
-        } catch (e) {
-          console.warn('Karma update:', e);
-        }
-      }
-
-      const updatedDetail: IssueReport = {
-        ...selectedReportDetail,
-        communityVotes: updatedVotes,
-        voteStats: { yes: yesCount, no: noCount },
-        isDisputed: isDisputed,
-      };
-
+      if (!user) throw new Error('Sign in required.');
+      const data = await submitCommunityAction({ action: 'vote', complaintId: selectedReportDetail.id,
+        vote: voteOption, comment: voteComment.trim() });
+      const updatedDetail = { ...selectedReportDetail,
+        communityVotes: data.report.communityVotes, voteStats: data.report.voteStats,
+        communityDisputed: data.report.communityDisputed };
       setSelectedReportDetail(updatedDetail);
-      setVoteSuccessMessage('Verification vote recorded! You earned +5 Karma Points.');
+      setVoteSuccessMessage('Verification vote recorded!');
       setVoteComment('');
       setVoteOption(null);
 
@@ -529,57 +465,7 @@ export default function CitizenDashboard() {
       setUser(effUser);
 
       try {
-        let userRole: string | null = null;
-        if (effUser.uid) {
-          try {
-            const userDoc = await getDoc(doc(db, 'users', effUser.uid));
-            if (userDoc.exists()) {
-              userRole = userDoc.data().role;
-            }
-          } catch (docErr) {
-            console.warn('Notice: Firestore user document fetch offline, fallback to local session:', docErr);
-          }
-        }
-        if (!userRole && effUser.email) {
-          try {
-            const q = query(collection(db, 'users'), where('email', '==', effUser.email.toLowerCase()));
-            const snap = await getDocs(q);
-            if (!snap.empty) {
-              userRole = snap.docs[0].data().role;
-            }
-          } catch (queryErr) {
-            console.warn('Notice: Firestore user query offline:', queryErr);
-          }
-        }
-
-        if (!userRole) {
-          const cachedUid = typeof window !== 'undefined' ? localStorage.getItem('user_uid') : null;
-          const cachedRole =
-            typeof window !== 'undefined' && cachedUid === effUser.uid
-              ? localStorage.getItem('user_role')
-              : null;
-          userRole = cachedRole || 'citizen';
-          try {
-            const nowIso = new Date().toISOString();
-            await setDoc(doc(db, 'users', effUser.uid), {
-              uid: effUser.uid,
-              email: (effUser.email || 'citizen@user.org').toLowerCase(),
-              name: (effUser.displayName || (effUser.email || 'citizen').split('@')[0]).slice(0, 120),
-              role: 'citizen',
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            }, { merge: true });
-          } catch (setErr) {
-            console.warn('Notice: Firestore profile setDoc offline:', setErr);
-          }
-        }
-
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('user_role', userRole);
-          localStorage.setItem('user_uid', effUser.uid);
-          if (effUser.email) localStorage.setItem('user_email', effUser.email.toLowerCase());
-        }
-
+        const userRole = await readPortalRole(effUser);
         if (userRole === 'authority') {
           router.push('/authority');
           return;
@@ -588,7 +474,8 @@ export default function CitizenDashboard() {
           return;
         }
       } catch (e) {
-        console.warn('Citizen role verification error:', e);
+        router.replace('/');
+        return;
       }
 
       setLoading(false);
@@ -747,8 +634,13 @@ export default function CitizenDashboard() {
   const handleImageSelect = async (file: File) => {
     if (!file) return;
 
+    const selectedAttempt = ++analysisRequest.current;
+    reportRequestId.current = null;
+    setSelectedImage(null);
+    setAnalyzingImage(true);
     // Reset previous report state so old categories or pothole details don't contaminate new image
     setAiResult(null);
+    setAnalysisId(null);
     setTitle('');
     setDescription('');
     setIssueType('');
@@ -763,12 +655,14 @@ export default function CitizenDashboard() {
     reader.onload = async (e) => {
       const rawBase64 = e.target?.result as string;
       const compressed = await compressImageBase64(rawBase64, 800, 0.65);
+      if (selectedAttempt !== analysisRequest.current) return;
       setSelectedImage(compressed);
       setImageMime('image/jpeg');
 
       // Trigger AI Analysis
       analyzeImageWithGemini(compressed, 'image/jpeg');
     };
+    reader.onerror = () => { if (selectedAttempt === analysisRequest.current) setAnalyzingImage(false); };
     reader.readAsDataURL(file);
   };
 
@@ -882,18 +776,20 @@ export default function CitizenDashboard() {
     if (videoRef.current && canvasRef.current) {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
+      const scale = Math.min(1, 800 / Math.max(video.videoWidth || 640, video.videoHeight || 480));
+      canvas.width = Math.round((video.videoWidth || 640) * scale);
+      canvas.height = Math.round((video.videoHeight || 480) * scale);
 
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
         setSelectedImage(dataUrl);
         setImageMime('image/jpeg');
 
         // Reset previous report state
         setAiResult(null);
+        setAnalysisId(null);
         setTitle('');
         setDescription('');
         setIssueType('');
@@ -912,29 +808,34 @@ export default function CitizenDashboard() {
 
   // Analyze Image using RF-DETR + Gemini 2.5 Flash Server Endpoint (Zero Fake Fallbacks)
   const analyzeImageWithGemini = async (base64Img: string, mime: string) => {
+    reportRequestId.current = null;
+    const analysisId = ++analysisRequest.current;
     setAnalyzingImage(true);
     setAiResult(null);
+    setAnalysisId(null);
     setPortalBanner(null);
 
     try {
-      const compressedImg = await compressImageBase64(base64Img, 800, 0.72);
+      const compressedImg = base64Img;
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 30000);
 
       const res = await fetch('/api/analyze-issue', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...await authHeaders() },
         body: JSON.stringify({ imageBase64: compressedImg, mimeType: mime }),
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
 
       const data = await res.json();
+      if (analysisId !== analysisRequest.current) return;
 
       if (res.ok && data.success && data.analysis) {
         const analysis: AIAnalysis = data.analysis;
         setAiResult(analysis);
+        setAnalysisId(typeof data.analysisId === 'string' ? data.analysisId : null);
         setCapturedImageHash(data.imageHash || analysis.imageHash || null);
 
         if (analysis.isCivicIssue === false) {
@@ -967,6 +868,7 @@ export default function CitizenDashboard() {
         });
       }
     } catch (err: any) {
+      if (analysisId !== analysisRequest.current) return;
       setPortalBanner({
         type: 'error',
         message:
@@ -975,8 +877,18 @@ export default function CitizenDashboard() {
             : 'Unable to reach AI analysis service. Please retry or enter details manually.',
       });
     } finally {
-      setAnalyzingImage(false);
+      if (analysisId === analysisRequest.current) setAnalyzingImage(false);
     }
+  };
+
+  const submitCommunityAction = async (payload: Record<string, unknown>) => {
+    const res = await fetch('/api/complaints/report', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...await authHeaders() },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'Request failed.');
+    return data;
   };
 
   // Fetch User Reports
@@ -985,10 +897,9 @@ export default function CitizenDashboard() {
     try {
       const q = query(collection(db, 'issues'), where('userId', '==', uid));
       const snapshot = await getDocs(q);
-      const reports: IssueReport[] = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...(doc.data() as Omit<IssueReport, 'id'>),
-      }));
+      const reports: IssueReport[] = await Promise.all(snapshot.docs.filter(d => !d.data().archivedAt).map(d => hydrateIssueEvidence({
+        id: d.id, ...(d.data() as Omit<IssueReport, 'id'>),
+      })));
       // Sort manually by date
       reports.sort((a, b) => {
         const timeA = a.createdAt?.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt || 0).getTime();
@@ -1008,12 +919,10 @@ export default function CitizenDashboard() {
   const fetchAllReports = async () => {
     setLoadingExplore(true);
     try {
-      const q = query(collection(db, 'issues'), where('status', 'in', [...ALL_ISSUE_STATUSES]));
-      const snapshot = await getDocs(q);
-      const reports: IssueReport[] = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...(doc.data() as Omit<IssueReport, 'id'>),
-      }));
+      const response = await fetch('/api/complaints/report', { headers: await authHeaders(), cache: 'no-store' });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || 'Community feed unavailable.');
+      const reports: IssueReport[] = data.reports;
       reports.sort((a, b) => {
         const timeA = a.createdAt?.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt || 0).getTime();
         const timeB = b.createdAt?.seconds ? b.createdAt.seconds * 1000 : new Date(b.createdAt || 0).getTime();
@@ -1040,7 +949,7 @@ export default function CitizenDashboard() {
     const { reportId, ticketId } = deleteConfirmModal;
     setDeleting(true);
     try {
-      await deleteDoc(doc(db, 'issues', reportId));
+      await submitCommunityAction({ action: 'delete', complaintId: reportId });
       setMyReports((prev) => prev.filter((r) => r.id !== reportId));
       setAllReports((prev) => prev.filter((r) => r.id !== reportId));
       if (selectedReportDetail?.id === reportId) {
@@ -1062,6 +971,7 @@ export default function CitizenDashboard() {
   const handleSubmitReport = async (e: React.FormEvent) => {
     e.preventDefault();
     setPortalBanner(null);
+    if (analyzingImage) { setPortalBanner({ type:'info', message:'Please wait for image analysis to finish.' }); return; }
     if (!selectedImage) {
       setPortalBanner({
         type: 'error',
@@ -1090,8 +1000,9 @@ export default function CitizenDashboard() {
 
     try {
       // Compress image to ensure document size is well under 100KB
-      const compressedImage = await compressImageBase64(selectedImage, 800, 0.6);
+      const compressedImage = selectedImage;
 
+      reportRequestId.current ??= crypto.randomUUID();
       const randomTicketNum = Math.floor(10000 + Math.random() * 90000);
       const generatedTicketId = `CIV-${randomTicketNum}`;
 
@@ -1137,7 +1048,7 @@ export default function CitizenDashboard() {
       try {
         const dupCheckRes = await fetch('/api/check-duplicates', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...await authHeaders() },
           body: JSON.stringify({
             newIssue: {
               latitude: location.latitude,
@@ -1149,10 +1060,10 @@ export default function CitizenDashboard() {
               imageBase64: compressedImage,
               imageHash: capturedImageHash || aiResult?.imageHash || null,
             },
-            candidateIssues: allReports.filter((r) => r.status !== 'Resolved' && r.status !== 'Closed' && !r.isDuplicate),
           }),
         });
 
+        if (!dupCheckRes.ok) throw new Error('Duplicate check unavailable.');
         if (dupCheckRes.ok) {
           const dupData = await dupCheckRes.json();
           if (dupData.duplicateFound && dupData.topMatch) {
@@ -1167,7 +1078,8 @@ export default function CitizenDashboard() {
           }
         }
       } catch (dupErr) {
-        console.warn('Duplicate detection call failed:', dupErr);
+        setPortalBanner({ type: 'error', message: 'Duplicate check unavailable. Please retry before submitting.' });
+        return;
       }
 
       // If no duplicate match, upload media to Firebase Storage and commit to Firestore
@@ -1184,193 +1096,52 @@ export default function CitizenDashboard() {
   };
 
   const createNewReport = async (reportData: Omit<IssueReport, 'id'>) => {
-    const finalReport = { ...reportData };
-
-    // Upload citizen photograph cleanly to Firebase Storage path: complaints/{ticketId}/...
-    const storageUpload = await uploadComplaintImageToStorage({
-      complaintId: finalReport.ticketId,
-      imageDataUrl: finalReport.imageUrl,
-    });
-    if (storageUpload.ok && storageUpload.url) {
-      finalReport.imageUrl = storageUpload.url;
-      finalReport.imageStoragePath = storageUpload.storagePath;
-      finalReport.evidencePhotos = [storageUpload.url];
-    }
-
-    const docRef = await addDoc(collection(db, 'issues'), finalReport);
-    const createdObj: IssueReport = {
-      id: docRef.id,
-      ...finalReport,
-    };
-
-    await createNotification({
-      recipientUid: user!.uid,
-      recipientRole: 'citizen',
-      complaintId: docRef.id,
-      ticketId: finalReport.ticketId,
-      title: `Complaint Registered: ${finalReport.ticketId}`,
-      message: `Your report "${finalReport.title}" has been routed to ${finalReport.department}.`,
-      type: 'COMPLAINT_REGISTERED',
-    });
-
-    await logSecurityEvent({
-      userId: user!.uid,
-      actorId: user!.uid,
-      email: user!.email || 'citizen@crowdcivic.org',
-      role: 'citizen',
-      actorRole: 'citizen',
-      complaintId: docRef.id,
-      ticketId: finalReport.ticketId,
-      previousState: 'NEW',
-      newState: 'Submitted',
-      action: 'COMPLAINT_REGISTERED',
-      portal: 'citizen',
-      status: 'SUCCESS',
-      details: `Registered ${finalReport.ticketId} (${finalReport.category}) routed to ${finalReport.department}. Storage: ${storageUpload.ok ? storageUpload.storagePath : 'inline-fallback'}`,
-    });
-
-    setSubmittedTicket(createdObj);
-    fetchUserReports(user!.uid);
+    if (!user) throw new Error('Sign in required.');
+    reportRequestId.current ??= crypto.randomUUID();
+    const data = await submitCommunityAction({ action: 'create', requestId: reportRequestId.current, analysisId, report: reportData });
+    setSubmittedTicket(data.report);
+    reportRequestId.current = null;
+    fetchUserReports(user.uid);
     fetchAllReports();
-    fetchUserNotifications(user!.uid).then(setNotifications);
+    fetchUserNotifications(user.uid).then(setNotifications);
   };
 
-  // Join Existing Duplicate Complaint
   const handleJoinExistingComplaint = async () => {
     if (!duplicateModal || !user) return;
-    const { match, compressedImage, newReportData } = duplicateModal;
+    const { match, newReportData } = duplicateModal;
     setSubmitting(true);
-
     try {
-      const parentRef = doc(db, 'issues', match.candidateId);
-      const parentSnap = await getDoc(parentRef);
-
-      if (parentSnap.exists()) {
-        const parentData = parentSnap.data();
-        const existingSupporters: string[] = parentData.supporters || [];
-        const existingPhotos: string[] = parentData.evidencePhotos || [parentData.imageUrl || compressedImage];
-
-        const newSupporters = Array.from(new Set([...existingSupporters, user.uid]));
-        const updatedSupportersCount = newSupporters.length;
-        const updatedDuplicateCount = (parentData.duplicateCount || 0) + 1;
-        const updatedPhotos = Array.from(new Set([...existingPhotos, compressedImage]));
-
-        let newSeverity = parentData.severity || 'Medium';
-        if (updatedSupportersCount >= 15) {
-          newSeverity = 'Critical';
-        } else if (updatedSupportersCount >= 5 && newSeverity !== 'Critical') {
-          newSeverity = 'High';
-        }
-
-        // Update parent issue with +1 supporter, extra photo, auto-escalated priority
-        await updateDoc(parentRef, {
-          supporters: newSupporters,
-          supportersCount: updatedSupportersCount,
-          upvotes: updatedSupportersCount,
-          duplicateCount: updatedDuplicateCount,
-          evidencePhotos: updatedPhotos,
-          severity: newSeverity,
-          updatedAt: new Date().toISOString(),
-        });
-
-        // Add duplicate child document to Firestore for complete audit log
-        const childTicketId = `CIV-DUP-${Math.floor(10000 + Math.random() * 90000)}`;
-        await addDoc(collection(db, 'issues'), {
-          ...newReportData,
-          ticketId: childTicketId,
-          parentId: match.candidateId,
-          isDuplicate: true,
-          duplicateMatchInfo: {
-            overallScore: match.overallScore,
-            locationScore: match.locationScore,
-            imageScore: match.imageScore,
-            textScore: match.textScore,
-            reason: match.reason,
-          },
-        });
-
-        setPortalBanner({
-          type: 'success',
-          message: `Joined ${match.ticketId}! Your support (+1) and photo evidence were added. Priority updated to ${newSeverity}.`,
-        });
-
-        setSubmittedTicket({
-          id: match.candidateId,
-          ...parentData,
-          ticketId: match.ticketId,
-          supportersCount: updatedSupportersCount,
-          severity: newSeverity,
-        } as IssueReport);
-
-        setDuplicateModal(null);
-        resetForm();
-        fetchUserReports(user.uid);
-        fetchAllReports();
-      }
+      reportRequestId.current ??= crypto.randomUUID();
+      const data = await submitCommunityAction({ action: 'join', requestId: reportRequestId.current,
+        complaintId: match.candidateId, analysisId, report: newReportData });
+      setPortalBanner({ type: 'success', message: 'Joined ' + match.ticketId + '! Your support and evidence were recorded.' });
+      resetForm();
+      setSubmittedTicket(data.report);
+      setDuplicateModal(null);
+      fetchUserReports(user.uid);
+      fetchAllReports();
     } catch (err: any) {
-      console.error('Error joining complaint:', err);
-      setPortalBanner({
-        type: 'error',
-        message: `Failed to join existing report: ${err.message}`,
-      });
-    } finally {
-      setSubmitting(false);
-    }
+      setPortalBanner({ type: 'error', message: err.message || 'Unable to join this report.' });
+    } finally { setSubmitting(false); }
   };
 
-  // Upvote / Support Issue from Feed
   const handleUpvoteIssue = async (issueId: string) => {
     if (!user) return;
     try {
-      const issueRef = doc(db, 'issues', issueId);
-      const snap = await getDoc(issueRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        const existingSupporters: string[] = data.supporters || [];
-        if (existingSupporters.includes(user.uid)) {
-          setPortalBanner({
-            type: 'info',
-            message: 'You have already supported this report.',
-          });
-          return;
-        }
-        const updatedSupporters = [...existingSupporters, user.uid];
-        const updatedCount = updatedSupporters.length;
-
-        let newSeverity = data.severity || 'Medium';
-        if (updatedCount >= 15) {
-          newSeverity = 'Critical';
-        } else if (updatedCount >= 5 && newSeverity !== 'Critical') {
-          newSeverity = 'High';
-        }
-
-        await updateDoc(issueRef, {
-          supporters: updatedSupporters,
-          supportersCount: updatedCount,
-          upvotes: updatedCount,
-          severity: newSeverity,
-        });
-
-        setAllReports((prev) =>
-          prev.map((r) =>
-            r.id === issueId
-              ? {
-                  ...r,
-                  supporters: updatedSupporters,
-                  supportersCount: updatedCount,
-                  upvotes: updatedCount,
-                  severity: newSeverity,
-                }
-              : r
-          )
-        );
-      }
-    } catch (err) {
-      console.error('Error upvoting issue:', err);
+      const data = await submitCommunityAction({ action: 'support', complaintId: issueId });
+      setAllReports(prev => prev.map(r => r.id === issueId ? {
+        ...r, supporters: data.report.supporters, supportersCount: data.report.supportersCount,
+        upvotes: data.report.upvotes, severity: data.report.severity,
+      } : r));
+    } catch (err: any) {
+      setPortalBanner({ type: 'error', message: err.message || 'Unable to support this report.' });
     }
   };
 
   const resetForm = () => {
+    reportRequestId.current = null;
+    analysisRequest.current++;
+    setAnalyzingImage(false);
     if (recognitionRef.current && isListening) {
       try {
         recognitionRef.current.stop();
@@ -1381,6 +1152,7 @@ export default function CitizenDashboard() {
     }
     setSelectedImage(null);
     setAiResult(null);
+    setAnalysisId(null);
     setTitle('');
     setIssueType('');
     setDescription('');
@@ -2128,8 +1900,12 @@ export default function CitizenDashboard() {
                           <button
                             type="button"
                             onClick={() => {
+                              analysisRequest.current++;
+                              reportRequestId.current = null;
+                              setAnalyzingImage(false);
                               setSelectedImage(null);
                               setAiResult(null);
+        setAnalysisId(null);
                             }}
                             className="absolute top-3 right-3 p-2 rounded-full bg-white border border-[#CBD5E1] text-[#13345D] hover:text-[#DC2626] transition-colors shadow-xs"
                             aria-label="Remove image"
@@ -2452,7 +2228,7 @@ export default function CitizenDashboard() {
                     </button>
                     <button
                       type="submit"
-                      disabled={submitting || !selectedImage || location.latitude === null || location.longitude === null || aiResult?.isCivicIssue === false || aiResult?.confidenceScore === 0}
+                      disabled={submitting || analyzingImage || !selectedImage || location.latitude === null || location.longitude === null || aiResult?.isCivicIssue === false || aiResult?.confidenceScore === 0}
                       className={`px-6 py-2.5 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors ${
                         location.latitude === null || location.longitude === null || aiResult?.isCivicIssue === false || aiResult?.confidenceScore === 0
                           ? 'bg-[#E2E8F0] text-[#64748B] cursor-not-allowed'
@@ -2968,7 +2744,7 @@ export default function CitizenDashboard() {
                   <div>
                     <h3 className="text-sm font-bold text-[#13345D] flex items-center gap-2">
                       <span>Community Verification (Supplementary Only)</span>
-                      {selectedReportDetail.isDisputed && <StatusDot status="Disputed" isDisputed />}
+                      {selectedReportDetail.communityDisputed && <span className="text-xs text-[#DC2626] font-medium">Community disagrees</span>}
                     </h3>
                     <p className="text-xs text-[#64748B]">
                       Optional transparency feedback from nearby residents. Never alters or overrides the official 3-gate RVE decision.
@@ -3067,7 +2843,7 @@ export default function CitizenDashboard() {
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-[#13345D]">Is this issue actually resolved on ground?</span>
-                      <span className="text-xs font-semibold text-[#15427B]">+5 Karma</span>
+                      <span className="text-xs font-semibold text-[#15427B]">Community feedback</span>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
@@ -3257,7 +3033,7 @@ export default function CitizenDashboard() {
                 ) : (
                   <>
                     <Users className="w-4 h-4" />
-                    <span>Join Existing Complaint (+1 Support &amp; Merge Photo)</span>
+                    <span>Join Existing Complaint (+1 Support &amp; Linked Evidence)</span>
                   </>
                 )}
               </button>
@@ -3265,8 +3041,8 @@ export default function CitizenDashboard() {
               <button
                 type="button"
                 onClick={() => {
-                  setDuplicateModal(null);
-                  createNewReport(duplicateModal.newReportData);
+                  setSubmitting(true);
+                  createNewReport(duplicateModal.newReportData).then(() => setDuplicateModal(null)).catch(err => setPortalBanner({ type: 'error', message: err.message || 'Report unavailable.' })).finally(() => setSubmitting(false));
                 }}
                 disabled={submitting}
                 className="w-full py-3 px-4 bg-white hover:bg-[#F4F8FD] text-[#13345D] font-semibold text-xs rounded-lg border border-[#CBD5E1] transition-colors"
@@ -3282,10 +3058,9 @@ export default function CitizenDashboard() {
       {deleteConfirmModal && (
         <div className="fixed inset-0 z-50 bg-[#0B2A52]/55 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white border border-[#DCE7F5] rounded-2xl p-6 max-w-md w-full shadow-2xl space-y-4">
-            <h3 className="text-xl font-bold text-[#13345D]">Delete This Civic Record?</h3>
+            <h3 className="text-xl font-bold text-[#13345D]">Archive This Civic Record?</h3>
             <p className="text-sm text-[#475569] leading-relaxed">
-              Record <span className="font-mono font-semibold text-[#13345D]">{deleteConfirmModal.ticketId}</span> and
-              its report history will be permanently removed. This cannot be undone.
+              Record <span className="font-mono font-semibold text-[#13345D]">{deleteConfirmModal.ticketId}</span> will be hidden from your feed, while its audit history is retained.
             </p>
 
             <div className="flex items-center gap-6 pt-2">

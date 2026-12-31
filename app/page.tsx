@@ -14,9 +14,9 @@ import {
   sendPasswordResetEmail,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
-import { logSecurityEvent } from '@/lib/audit';
+import { doc, updateDoc } from 'firebase/firestore';
 import { LANGUAGES, useLanguage } from '@/lib/LanguageContext';
+import { readPortalRole } from '@/lib/client-auth';
 import { SAMPLE_ACCOUNTS } from '@/lib/sampleAccounts';
 import { motion } from 'motion/react';
 import heroCitySkyline from '@/src/assets/images/hero_city_skyline_1794927740072.jpg';
@@ -116,7 +116,6 @@ export default function LandingPage() {
 
   const isSigningInRef = useRef(false);
 
-  // Note: Demo account documents are created post-authentication to comply with Firestore security rules.
 
   const redirectByRole = useCallback(
     (userRole: string) => {
@@ -131,46 +130,11 @@ export default function LandingPage() {
     [router]
   );
 
-  const resolveRoleByCredentials = useCallback(
-    async (activeUid: string, cleanEmail: string): Promise<'citizen' | 'authority' | 'admin'> => {
-      const normalizeRole = (raw?: string | null): 'citizen' | 'authority' | 'admin' | null => {
-        if (raw === 'admin' || raw === 'authority' || raw === 'citizen') return raw;
-        return null;
-      };
-
-      try {
-        const userDoc = await getDoc(doc(db, 'users', activeUid));
-        if (userDoc.exists()) {
-          const docRole = normalizeRole(userDoc.data()?.role);
-          if (docRole) return docRole;
-        }
-      } catch (err) {
-        console.warn('Notice checking user UID role:', err);
-      }
-
-      if (cleanEmail) {
-        try {
-          const emailQuery = query(collection(db, 'users'), where('email', '==', cleanEmail));
-          const snap = await getDocs(emailQuery);
-          if (!snap.empty) {
-            for (const d of snap.docs) {
-              const emailRole = normalizeRole(d.data()?.role);
-              if (emailRole) return emailRole;
-            }
-          }
-        } catch (err) {
-          console.warn('Notice checking user email role:', err);
-        }
-
-        const matchedSample = SAMPLE_ACCOUNTS.find((a) => a.email.toLowerCase() === cleanEmail);
-        if (matchedSample) return matchedSample.role;
-      }
-
-      // All users outside the 3 fixed sample accounts default to citizen until promoted by Admin
-      return 'citizen';
-    },
-    []
-  );
+  const resolveRoleByCredentials = useCallback(async (activeUid: string, _cleanEmail: string) => {
+    const active = auth.currentUser;
+    if (!active || active.uid !== activeUid) throw new Error('Sign in required.');
+    return readPortalRole(active);
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -182,17 +146,10 @@ export default function LandingPage() {
         try {
           const resolvedRole = await resolveRoleByCredentials(user.uid, effEmail);
           setExistingRole(resolvedRole);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('user_role', resolvedRole);
-            localStorage.setItem('user_email', effEmail);
-            localStorage.setItem('user_uid', user.uid);
-          }
         } catch (err) {
-          console.warn('Firestore offline notice fetching user document:', err);
-          const cachedRole = typeof window !== 'undefined' ? localStorage.getItem('user_role') : null;
-          if (cachedRole) {
-            setExistingRole(cachedRole);
-          }
+          setExistingRole(null);
+          setError('Unable to verify account role. Please sign in again.');
+
         }
       } else {
         setCurrentUser(null);
@@ -230,81 +187,13 @@ export default function LandingPage() {
     }
   };
 
-  const handleSampleQuickSignIn = async (sampleEmail: string) => {
-    const sampleAcc = SAMPLE_ACCOUNTS.find((a) => a.email.toLowerCase() === sampleEmail.toLowerCase());
-    if (!sampleAcc) return;
-    setMode('signin');
+  const handleSampleQuickSignIn = (role: string) => {
+    setMode(role === 'citizen' ? 'signup' : 'signin');
     setForgotPasswordMode(false);
-    setFullName(sampleAcc.name);
-    setEmail(sampleAcc.email);
-    setPassword(sampleAcc.defaultPassword);
+    setFullName('');
+    setEmail('');
+    setPassword('');
     setError('');
-    setAuthLoading(true);
-    isSigningInRef.current = true;
-
-    try {
-      let signedUser: FirebaseUser | null = null;
-      try {
-        const cred = await signInWithEmailAndPassword(auth, sampleAcc.email, sampleAcc.defaultPassword);
-        signedUser = cred.user;
-      } catch (signInErr: any) {
-        const code = signInErr?.code || '';
-        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-          throw new Error(
-            'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password under Authentication → Sign-in method in project jovial-folder-dlll2, or use Continue with Google.'
-          );
-        }
-        try {
-          const created = await createUserWithEmailAndPassword(auth, sampleAcc.email, sampleAcc.defaultPassword);
-          signedUser = created.user;
-        } catch (createErr: any) {
-          const createCode = createErr?.code || '';
-          if (createCode === 'auth/operation-not-allowed' || createCode === 'auth/admin-restricted-operation') {
-            throw new Error(
-              'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password under Authentication → Sign-in method in project jovial-folder-dlll2, or use Continue with Google.'
-            );
-          }
-          throw new Error(createErr?.message || 'Unable to sign in with sample account.');
-        }
-      }
-
-      const activeUid = signedUser.uid;
-      const existingProfile = await getDoc(doc(db, 'users', activeUid));
-      const profilePayload: Record<string, any> = {
-        uid: activeUid,
-        name: sampleAcc.name,
-        email: sampleAcc.email,
-        role: sampleAcc.role,
-        department: sampleAcc.department,
-        updatedAt: new Date().toISOString(),
-      };
-      if (!existingProfile.exists()) {
-        profilePayload.createdAt = new Date().toISOString();
-      }
-      await setDoc(doc(db, 'users', activeUid), profilePayload, { merge: true });
-
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('user_role', sampleAcc.role);
-        localStorage.setItem('user_email', sampleAcc.email);
-        localStorage.setItem('user_uid', activeUid);
-      }
-
-      await logSecurityEvent({
-        userId: activeUid,
-        email: sampleAcc.email,
-        role: sampleAcc.role,
-        action: 'LOGIN_SUCCESS',
-        portal: sampleAcc.role as any,
-        status: 'SUCCESS',
-        details: `Sample account signed in directly as ${sampleAcc.role.toUpperCase()}.`,
-      });
-
-      window.location.href = `/${sampleAcc.role}`;
-    } catch (err: any) {
-      setError(err?.message || 'Unable to sign in with sample account.');
-      setAuthLoading(false);
-      isSigningInRef.current = false;
-    }
   };
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
@@ -320,11 +209,11 @@ export default function LandingPage() {
     setResetLoading(true);
     try {
       await sendPasswordResetEmail(auth, targetEmail);
-      setResetSuccess(`Password reset link sent to ${targetEmail}. Check your inbox and spam folder.`);
+      setResetSuccess('If this address is registered, a reset link will arrive shortly.');
     } catch (err: any) {
       const code = err?.code || '';
       if (code === 'auth/user-not-found') {
-        setResetError(`No Email/Password account exists for "${targetEmail}".`);
+        setResetSuccess('If this address is registered, a reset link will arrive shortly.');
       } else if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
         setResetError(
           'Email/Password authentication is disabled in Firebase Console. Enable Email/Password under Authentication → Sign-in method to reset passwords.'
@@ -343,35 +232,11 @@ export default function LandingPage() {
     activeUid: string,
     cleanEmail: string,
     displayName: string,
-    assignedRole: 'citizen' | 'authority' | 'admin'
+    _assignedRole: 'citizen' | 'authority' | 'admin'
   ) => {
-    const safeName = (displayName || cleanEmail.split('@')[0] || 'CrowdCivic User').trim().slice(0, 120);
-    const nowIso = new Date().toISOString();
-    try {
-      const userRef = doc(db, 'users', activeUid);
-      const userDoc = await getDoc(userRef);
-      if (!userDoc.exists()) {
-        await setDoc(userRef, {
-          uid: activeUid,
-          email: cleanEmail,
-          name: safeName,
-          role: assignedRole,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        });
-      } else {
-        const existingData = userDoc.data();
-        const updates: Record<string, any> = {};
-        if (!existingData?.uid) updates.uid = activeUid;
-        if (safeName && existingData?.name !== safeName) updates.name = safeName;
-        if (Object.keys(updates).length > 0) {
-          updates.updatedAt = nowIso;
-          await setDoc(userRef, updates, { merge: true });
-        }
-      }
-    } catch (err) {
-      console.warn('Firestore profile sync notice (non-blocking):', err);
-    }
+    if (auth.currentUser?.uid !== activeUid) throw new Error('Session changed.');
+    const name = (displayName || cleanEmail.split('@')[0] || 'CrowdCivic User').trim().slice(0, 120);
+    await updateDoc(doc(db, 'users', activeUid), { name, updatedAt: new Date().toISOString() }).catch(() => {});
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -382,14 +247,8 @@ export default function LandingPage() {
 
     const cleanName = fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
-    const cleanPass = password.trim();
+    const cleanPass = password;
 
-    if (mode === 'signin' && !cleanName) {
-      setError('Please enter your name, email ID, and password to sign in.');
-      setAuthLoading(false);
-      isSigningInRef.current = false;
-      return;
-    }
 
     if (!cleanEmail || !cleanPass) {
       setError('Please enter both email and password to proceed.');
@@ -406,155 +265,16 @@ export default function LandingPage() {
     }
 
     let user: FirebaseUser | null = null;
-    let isNewlyRegistered = false;
 
     if (mode === 'signin') {
-      const sampleAcc = SAMPLE_ACCOUNTS.find((a) => a.email.toLowerCase() === cleanEmail);
-      if (sampleAcc) {
-        const isPasswordValid =
-          sampleAcc.passwords.some((p) => p.toLowerCase() === cleanPass.toLowerCase()) ||
-          cleanPass === sampleAcc.defaultPassword;
-
-        if (!isPasswordValid) {
-          setError('Incorrect email or password. Please verify your credentials and try again.');
-          setAuthLoading(false);
-          isSigningInRef.current = false;
-          return;
-        }
-
-        try {
-          try {
-            const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
-            user = cred.user;
-          } catch (signInErr: any) {
-            const signInCode = signInErr?.code || '';
-            if (signInCode === 'auth/operation-not-allowed' || signInCode === 'auth/admin-restricted-operation') {
-              setError(
-                'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password under Authentication → Sign-in method in project jovial-folder-dlll2, or use Continue with Google.'
-              );
-              setAuthLoading(false);
-              isSigningInRef.current = false;
-              return;
-            }
-            try {
-              const newCred = await createUserWithEmailAndPassword(auth, cleanEmail, sampleAcc.defaultPassword);
-              user = newCred.user;
-            } catch (createErr: any) {
-              const createCode = createErr?.code || '';
-              if (createCode === 'auth/operation-not-allowed' || createCode === 'auth/admin-restricted-operation') {
-                setError(
-                  'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password under Authentication → Sign-in method in project jovial-folder-dlll2, or use Continue with Google.'
-                );
-              } else if (createCode === 'auth/email-already-in-use') {
-                setError('Account password mismatch in Firebase Auth. Please use the registered password or Forgot Password.');
-              } else {
-                setError(createErr?.message || 'Unable to authenticate with Firebase Auth.');
-              }
-              setAuthLoading(false);
-              isSigningInRef.current = false;
-              return;
-            }
-          }
-
-          const activeUid = user.uid;
-          const assignedRole = sampleAcc.role;
-
-          try {
-            const existingProfile = await getDoc(doc(db, 'users', activeUid));
-            const profilePayload: Record<string, any> = {
-              uid: activeUid,
-              name: (cleanName || sampleAcc.name).slice(0, 120),
-              email: cleanEmail,
-              role: assignedRole,
-              department: sampleAcc.department,
-              updatedAt: new Date().toISOString(),
-            };
-            if (!existingProfile.exists()) {
-              profilePayload.createdAt = new Date().toISOString();
-            }
-            await setDoc(doc(db, 'users', activeUid), profilePayload, { merge: true });
-          } catch (profileErr) {
-            console.warn('Sample profile sync notice:', profileErr);
-          }
-
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('user_role', assignedRole);
-            localStorage.setItem('user_email', cleanEmail);
-            localStorage.setItem('user_uid', activeUid);
-          }
-
-          await logSecurityEvent({
-            userId: activeUid,
-            email: cleanEmail,
-            role: assignedRole,
-            action: 'LOGIN_SUCCESS',
-            portal: assignedRole as any,
-            status: 'SUCCESS',
-            details: `User signed in as ${assignedRole.toUpperCase()}.`,
-          }).catch(() => {});
-
-          window.location.href = `/${assignedRole}`;
-          return;
-        } catch (err: any) {
-          console.warn('Sign in notice:', err);
-          setError(err?.message || 'Sign in error. Please verify your credentials and try again.');
-          setAuthLoading(false);
-          isSigningInRef.current = false;
-          return;
-        }
-      }
-
       try {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
         user = cred.user;
-      } catch (err: any) {
-        const errCode = err?.code || '';
-        // If this is a brand-new user signing in directly with Name + Email + Password,
-        // seamlessly create their Citizen account and divert them to the Citizen Portal.
-        // If the email already exists with a different password, createUserWithEmailAndPassword
-        // returns auth/email-already-in-use so wrong passwords are still strictly rejected.
-        if (errCode === 'auth/user-not-found' || errCode === 'auth/invalid-credential') {
-          try {
-            const created = await createUserWithEmailAndPassword(auth, cleanEmail, cleanPass);
-            user = created.user;
-            isNewlyRegistered = true;
-          } catch (createErr: any) {
-            const createCode = createErr?.code || '';
-            let errorMsg = 'Incorrect email or password. Please verify your credentials and try again.';
-            if (createCode === 'auth/email-already-in-use') {
-              errorMsg = 'Incorrect password for this account. Please try again or use Forgot Password.';
-            } else if (createCode === 'auth/weak-password') {
-              errorMsg = 'Password must be at least 6 characters to create a new account.';
-            } else if (createCode === 'auth/invalid-email') {
-              errorMsg = 'Please enter a valid email address.';
-            } else if (createCode === 'auth/operation-not-allowed' || createCode === 'auth/admin-restricted-operation') {
-              errorMsg =
-                'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password authentication or use Continue with Google.';
-            }
-            setError(errorMsg);
-            setAuthLoading(false);
-            isSigningInRef.current = false;
-            return;
-          }
-        } else {
-          let errorMsg = 'Failed to sign in. Please check your email and password.';
-          if (errCode === 'auth/operation-not-allowed' || errCode === 'auth/admin-restricted-operation') {
-            errorMsg =
-              'Email/Password sign-in is disabled in Firebase Console. Enable Email/Password authentication or use Continue with Google.';
-          } else if (errCode === 'auth/wrong-password') {
-            errorMsg = 'Incorrect email or password. Please verify your credentials and try again.';
-          } else if (errCode === 'auth/invalid-email') {
-            errorMsg = 'Please enter a valid email address.';
-          } else if (errCode === 'auth/too-many-requests') {
-            errorMsg = 'Access disabled temporarily due to too many failed attempts. Try again later.';
-          } else if (err?.message) {
-            errorMsg = err.message;
-          }
-          setError(errorMsg);
-          setAuthLoading(false);
-          isSigningInRef.current = false;
-          return;
-        }
+      } catch {
+        setError('Incorrect email or password. Use Sign Up to create an account.');
+        setAuthLoading(false);
+        isSigningInRef.current = false;
+        return;
       }
 
       if (!user) {
@@ -565,9 +285,8 @@ export default function LandingPage() {
       }
 
       const activeUid = user.uid;
-      const assignedRole = isNewlyRegistered
-        ? 'citizen'
-        : await resolveRoleByCredentials(activeUid, cleanEmail);
+      const assignedRole = await resolveRoleByCredentials(activeUid, cleanEmail).catch(() => null);
+      if (!assignedRole) { setError('Unable to verify account role. Please retry.'); setAuthLoading(false); isSigningInRef.current = false; return; }
 
       await persistUserProfileSafely(
         activeUid,
@@ -575,24 +294,6 @@ export default function LandingPage() {
         cleanName || cleanEmail.split('@')[0],
         assignedRole
       );
-
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('user_role', assignedRole);
-        localStorage.setItem('user_email', cleanEmail);
-        localStorage.setItem('user_uid', activeUid);
-      }
-
-      await logSecurityEvent({
-        userId: activeUid,
-        email: cleanEmail,
-        role: assignedRole,
-        action: isNewlyRegistered ? 'SIGNUP_SUCCESS' : 'LOGIN_SUCCESS',
-        portal: assignedRole as any,
-        status: 'SUCCESS',
-        details: isNewlyRegistered
-          ? `New citizen account created and signed in.`
-          : `User signed in successfully.`,
-      }).catch(() => {});
 
       window.location.href = `/${assignedRole}`;
     } else {
@@ -634,25 +335,10 @@ export default function LandingPage() {
       }
 
       const activeUid = user.uid;
-      const assignedRole = await resolveRoleByCredentials(activeUid, cleanEmail);
+      const assignedRole = await resolveRoleByCredentials(activeUid, cleanEmail).catch(() => null);
+      if (!assignedRole) { setError('Unable to verify account role. Please retry.'); setAuthLoading(false); isSigningInRef.current = false; return; }
 
       await persistUserProfileSafely(activeUid, cleanEmail, cleanEmail.split('@')[0], assignedRole);
-
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('user_role', assignedRole);
-        localStorage.setItem('user_email', cleanEmail);
-        localStorage.setItem('user_uid', activeUid);
-      }
-
-      await logSecurityEvent({
-        userId: activeUid,
-        email: cleanEmail,
-        role: assignedRole,
-        action: 'SIGNUP_SUCCESS',
-        portal: assignedRole as any,
-        status: 'SUCCESS',
-        details: `New account registered (${assignedRole.toUpperCase()}).`,
-      }).catch(() => {});
 
       window.location.href = `/${assignedRole}`;
     }
@@ -691,22 +377,6 @@ export default function LandingPage() {
         user.displayName || fullName || googleEmail.split('@')[0] || 'CrowdCivic User',
         assignedRole
       );
-
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('user_role', assignedRole);
-        localStorage.setItem('user_email', googleEmail);
-        localStorage.setItem('user_uid', user.uid);
-      }
-
-      await logSecurityEvent({
-        userId: user.uid,
-        email: googleEmail,
-        role: assignedRole,
-        action: 'LOGIN_SUCCESS',
-        portal: assignedRole as any,
-        status: 'SUCCESS',
-        details: `User signed in with Google as ${assignedRole.toUpperCase()}.`,
-      }).catch(() => {});
 
       setAuthModalOpen(false);
       window.location.href = `/${assignedRole}`;
@@ -1702,11 +1372,10 @@ export default function LandingPage() {
                     {mode === 'signin' && (
                       <div>
                         <label className="block text-xs font-semibold text-[#13345D] mb-1.5">
-                          Full Name <span className="text-[#DC2626]">*</span>
+                          Full Name <span className="text-[#64748B]">(optional)</span>
                         </label>
                         <input
                           type="text"
-                          required
                           value={fullName}
                           onChange={(e) => setFullName(e.target.value)}
                           placeholder="e.g. Aarav Mehta"
@@ -1797,13 +1466,13 @@ export default function LandingPage() {
                     </button>
                   </form>
 
-                  {/* Fixed Sample Accounts for Direct Module Access */}
+                  {/* Portal Access for Direct Module Access */}
                   <div className="p-3.5 rounded-xl bg-[#F4F8FD] border border-[#DCE7F5] space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-bold uppercase tracking-wider text-[#15427B]">
-                        Fixed Sample Accounts
+                        Portal Access
                       </span>
-                      <span className="text-[10px] text-[#64748B]">1-Click Direct Portal</span>
+                      <span className="text-[10px] text-[#64748B]">Registered accounts</span>
                     </div>
                     <div className="grid grid-cols-3 gap-2">
                       {SAMPLE_ACCOUNTS.map((acc) => (
@@ -1811,12 +1480,12 @@ export default function LandingPage() {
                           key={acc.role}
                           type="button"
                           disabled={authLoading}
-                          onClick={() => handleSampleQuickSignIn(acc.email)}
+                          onClick={() => handleSampleQuickSignIn(acc.role)}
                           className="p-2 rounded-lg bg-white border border-[#DCE7F5] hover:border-[#15427B] hover:bg-[#EFF6FF] transition-colors text-left disabled:opacity-60"
                         >
                           <span className="text-[11px] font-bold text-[#13345D] capitalize block">{acc.role}</span>
                           <span className="text-[10px] text-[#64748B] font-mono truncate block mt-0.5">
-                            {acc.defaultPassword}
+                            {acc.role === 'citizen' ? 'Sign up' : 'Sign in'}
                           </span>
                         </button>
                       ))}

@@ -1,0 +1,60 @@
+name: Isolated verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  application:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_FIREBASE_PROJECT_ID: demo-crowdcivic-build
+      NEXT_PUBLIC_FIREBASE_DATABASE_ID: '(default)'
+      NEXT_PUBLIC_FIREBASE_API_KEY: synthetic-build-key
+      NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: demo-crowdcivic-build.invalid
+      NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET: demo-crowdcivic-build.invalid
+      NEXT_PUBLIC_FIREBASE_APP_ID: synthetic-build-app
+      NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID: '000000000000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+  firebase-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - run: npm run test:rules
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high --fetch-retries=1 --fetch-timeout=30000
+      # Keep the complete tooling/development gate; do not hide known high findings.
+      - run: npm audit --audit-level=high --fetch-retries=1 --fetch-timeout=30000

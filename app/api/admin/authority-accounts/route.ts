@@ -1,134 +1,71 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { getAdminAuth, getAdminDb, isAdminSdkPermissionDenied, verifyBearerIdToken } from '@/lib/firebase-admin';
-import { db } from '@/lib/firebase';
-import { doc, setDoc, collection, addDoc } from 'firebase/firestore';
-import { DEFAULT_PIN_ADMIN } from '@/lib/audit';
+import { NextResponse } from 'next/server';
+import { getAdminAuth } from '@/lib/firebase-admin';
+import { apiError, assertActorRole, HttpError, readJson, readText, requireActor, requireRecentAuth } from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Executive Admin Field Authority Provisioning Endpoint (Phase 2)
- * Creates a Field Authority account with PIN 2FA and records governance audit log.
- */
-export async function POST(req: NextRequest) {
+/** Provision a disabled Auth account, commit the real UID/role, then enable sign-in. */
+export async function POST(req: Request) {
   try {
-    const serverTimestamp = new Date().toISOString();
-    const body = await req.json();
-    const {
-      email,
-      password,
-      name,
-      department,
-      adminPin,
-      adminUid,
-      adminEmail,
-    } = body as {
-      email: string;
-      password: string;
-      name?: string;
-      department: string;
-      adminPin: string;
-      adminUid?: string;
-      adminEmail?: string;
-    };
-
-    if (!email || !password || password.length < 6 || !department) {
-      return NextResponse.json(
-        { success: false, error: 'Valid email, password (min 6 chars), and department are required.' },
-        { status: 400 }
-      );
+    const actor = await requireActor(req, ['admin']);
+    requireRecentAuth(actor);
+    const body = await readJson(req);
+    const email = readText(body.email, 'email', 254, true).toLowerCase();
+    const name = readText(body.name, 'name', 120) || 'Municipal Field Officer';
+    const department = readText(body.department, 'department', 160, true);
+    const password = body.password;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      typeof password !== 'string' || password.length < 12 || password.length > 128) {
+      throw new HttpError(400, 'Valid email and a password of at least 12 characters are required.');
     }
-
-    if ((adminPin || '').trim() !== DEFAULT_PIN_ADMIN) {
-      return NextResponse.json(
-        { success: false, error: 'Invalid Executive Admin 2FA Security PIN.' },
-        { status: 403 }
-      );
-    }
-
-    const authCheck = await verifyBearerIdToken(req.headers.get('authorization'));
-    const effectiveAdminUid = authCheck.decoded?.uid || adminUid || 'admin_user';
-    const effectiveAdminEmail = authCheck.decoded?.email || adminEmail || 'admin@crowdcivic.org';
-    const cleanEmail = email.trim().toLowerCase();
-
-    let createdUid = 'auth_pending_' + cleanEmail.replace(/[^a-z0-9]/gi, '_');
-    let authAccountCreated = false;
-    let iamNotice: string | null = null;
-
+    const auth = getAdminAuth();
+    let uid: string;
     try {
-      const userRec = await getAdminAuth().createUser({
-        email: cleanEmail,
-        password,
-        displayName: name || 'Field Authority Official',
-        emailVerified: true,
-      });
-      createdUid = userRec.uid;
-      authAccountCreated = true;
-    } catch (authErr: any) {
-      if (isAdminSdkPermissionDenied(authErr) || String(authErr?.message || '').includes('PERMISSION_DENIED')) {
-        iamNotice =
-          'Authority role pre-approved in Firestore. Grant roles/firebaseauth.admin to the runtime service account in Google Cloud IAM to create Auth credentials server-side.';
-      } else if (authErr?.code === 'auth/email-already-exists') {
-        const existing = await getAdminAuth().getUserByEmail(cleanEmail).catch(() => null);
-        if (existing) {
-          createdUid = existing.uid;
-          authAccountCreated = true;
-        }
-      } else {
-        iamNotice = authErr?.message || 'Auth provisioning deferred.';
+      const record = await auth.createUser({ email, password, displayName: name, emailVerified: false, disabled: true });
+      uid = record.uid;
+    } catch (error: unknown) {
+      if ((error as { code?: string })?.code === 'auth/email-already-exists') {
+        throw new HttpError(409, 'Account already exists. Use role management instead.');
       }
+      throw error;
     }
-
-    const userDocData = {
-      uid: createdUid,
-      email: cleanEmail,
-      name: name || 'Municipal Field Officer',
-      role: 'authority',
-      department,
-      approvedBy: effectiveAdminEmail,
-      authAccountCreated,
-      createdAt: serverTimestamp,
-      updatedAt: serverTimestamp,
-    };
-
-    const auditEntry = {
-      timestamp: serverTimestamp,
-      userId: effectiveAdminUid,
-      actorId: effectiveAdminUid,
-      email: effectiveAdminEmail,
-      role: 'admin',
-      actorRole: 'admin',
-      action: 'AUTHORITY_ACCOUNT_PROVISIONED',
-      portal: 'admin',
-      status: 'SUCCESS',
-      details: `Admin provisioned Field Authority account for ${cleanEmail} (${department}). AuthCreated: ${authAccountCreated}`,
-    };
-
+    const timestamp = new Date().toISOString();
+    const userRef = actor.db.collection('users').doc(uid);
+    const auditRef = actor.db.collection('auditLogs').doc();
+    // Auth and Firestore cannot participate in one transaction. An incomplete
+    // provision remains disabled; never fabricate a profile for an Auth failure.
     try {
-      const adminDb = getAdminDb();
-      await Promise.all([
-        adminDb.collection('users').doc(createdUid).set(userDocData, { merge: true }),
-        adminDb.collection('auditLogs').add(auditEntry),
-      ]);
-    } catch {
-      await setDoc(doc(db, 'users', createdUid), userDocData, { merge: true });
-      await addDoc(collection(db, 'auditLogs'), auditEntry);
+      await actor.db.runTransaction(async tx => {
+        await assertActorRole(tx, actor, ['admin']);
+        tx.create(userRef, {
+          uid, email, name, role: 'authority', department, approvedBy: actor.email,
+          authAccountCreated: true, createdAt: timestamp, updatedAt: timestamp,
+        });
+        tx.create(auditRef, {
+          timestamp, userId: actor.uid, actorId: actor.uid, email: actor.email,
+          role: 'admin', actorRole: 'admin', action: 'AUTHORITY_ACCOUNT_PROVISIONED',
+          portal: 'admin', status: 'WARNING', details: 'Authority account prepared; sign-in activation pending for ' + uid,
+        });
+      });
+    } catch (error) {
+      await auth.deleteUser(uid).catch(() => console.error('Disabled account requires operator cleanup.'));
+      throw error;
     }
-
-    return NextResponse.json({
-      success: true,
-      uid: createdUid,
-      email: cleanEmail,
-      role: 'authority',
-      department,
-      authAccountCreated,
-      iamNotice,
-    });
-  } catch (err: any) {
-    console.error('Error in /api/admin/authority-accounts:', err);
-    return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to provision Field Authority account.' },
-      { status: 500 }
-    );
+    // Recheck permission before activation. Failure leaves disabled account for
+    // explicit operator reconciliation rather than pretending it was provisioned.
+    await actor.db.runTransaction(async tx => { await assertActorRole(tx, actor, ['admin']); });
+    await auth.updateUser(uid, { disabled: false });
+    try {
+      await actor.db.runTransaction(async tx => {
+        await assertActorRole(tx, actor, ['admin']);
+        tx.update(auditRef, { status: 'SUCCESS', details: 'Authority account activated for ' + uid });
+      });
+    } catch (error) {
+      await auth.updateUser(uid, { disabled: true }).catch(() => console.error('Authority account requires operator reconciliation.'));
+      throw error;
+    }
+    return NextResponse.json({ success: true, uid, email, role: 'authority', department, authAccountCreated: true, iamNotice: null });
+  } catch (error: unknown) {
+    return apiError(error);
   }
 }

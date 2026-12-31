@@ -91,16 +91,19 @@ export async function runRFDETRDetection(
         body: cleanBase64,
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        lastError = `RF-DETR HTTP ${res.status}: ${errText.slice(0, 160)}`;
+        lastError = `RF-DETR HTTP ${res.status}`;
         continue;
       }
 
       const data = await res.json();
-      const rawPreds: any[] = Array.isArray(data?.predictions) ? data.predictions : [];
+      if (!Array.isArray(data?.predictions) || data.predictions.length > 500) { lastError = 'RF-DETR returned malformed predictions'; continue; }
+      const rawPreds: any[] = data.predictions;
+      if (rawPreds.some(p => !p || ![p.x,p.y,p.width,p.height,p.confidence].every(v => typeof v === 'number' && Number.isFinite(v)) ||
+        p.width <= 0 || p.height <= 0 || p.x < 0 || p.y < 0 || p.confidence < 0 || p.confidence > 1 || typeof (p.class || p.label) !== 'string' || (p.class || p.label).length > 160)) {
+        lastError = 'RF-DETR returned invalid detection geometry or confidence'; continue;
+      }
 
       const detections: RFDETRDetection[] = rawPreds.map((p) => {
         const x = Number(p.x ?? 0);
@@ -137,9 +140,8 @@ export async function runRFDETRDetection(
         imageHeight: data?.image?.height,
       };
     } catch (err: any) {
-      clearTimeout(timer);
-      lastError = err?.name === 'AbortError' ? 'RF-DETR request timed out.' : err?.message || String(err);
-    }
+      lastError = err?.name === 'AbortError' ? 'RF-DETR request timed out.' : 'RF-DETR response unavailable.';
+    } finally { clearTimeout(timer); }
   }
 
   return {

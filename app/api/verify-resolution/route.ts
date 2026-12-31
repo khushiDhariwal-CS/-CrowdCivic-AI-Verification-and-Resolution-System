@@ -1,500 +1,228 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  executeRVE,
-  extractKeyframesFromVideoBuffer,
-  runGate1Geofence,
-} from '@/lib/rve';
-import { RFDETRDetection } from '@/lib/types/civic';
-import defaultConfig from '../../../firebase-applet-config.json';
+import { createHash, randomUUID } from 'node:crypto';
+import { getAdminStorage } from '@/lib/firebase-admin';
+import { requireActor, assertAssigned, assertActorRole, HttpError, apiError, readId, readJson } from '@/lib/server-auth';
+import { executeRVE, extractKeyframesFromVideoBuffer, runGate1Geofence } from '@/lib/rve';
+import { validateEvidenceImage } from '@/lib/server-evidence';
+import { consumeRequestQuota } from '@/lib/server-quota';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+const MAX_VIDEO = 12 * 1024 * 1024;
+const MAX_REQUEST = 4 * 1024 * 1024 + 65536;
+const MAX_IMAGE = 2 * 1024 * 1024;
+const ATTEMPT_MAX_AGE = 5 * 60 * 1000;
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
-const MAX_FFMPEG_VIDEO_BYTES = 12 * 1024 * 1024; // 12 MB ceiling for fast FFmpeg decode
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+function location(value: unknown) {
+  const v = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const valid = (n: unknown, limit: number) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= limit ? n : null;
+  return {
+    latitude: valid(v.latitude, 90), longitude: valid(v.longitude, 180),
+    accuracy: typeof v.accuracy === 'number' && Number.isFinite(v.accuracy) && v.accuracy >= 0 && v.accuracy <= 10000 ? v.accuracy : null,
+    address: typeof v.address === 'string' ? v.address.slice(0, 300) : '',
+  };
 }
-
-/**
- * Recursively decodes a Firestore REST API Value object into a plain JS value.
- */
-function decodeFirestoreValue(val: any): any {
-  if (!val || typeof val !== 'object') return null;
-  if ('stringValue' in val) return val.stringValue;
-  if ('booleanValue' in val) return Boolean(val.booleanValue);
-  if ('integerValue' in val) return Number(val.integerValue);
-  if ('doubleValue' in val) return Number(val.doubleValue);
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('nullValue' in val) return null;
-  if ('arrayValue' in val) {
-    const values = val.arrayValue?.values;
-    return Array.isArray(values) ? values.map(decodeFirestoreValue) : [];
-  }
-  if ('mapValue' in val) {
-    const fields = val.mapValue?.fields || {};
-    const out: Record<string, any> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      out[k] = decodeFirestoreValue(v);
+function checkState(issue: FirebaseFirestore.DocumentData) {
+  if (issue.status !== 'In Progress' || issue.isDuplicate || issue.manualReviewQueue || issue.archivedAt) throw new HttpError(409, 'Complaint is not eligible for a new resolution attempt.');
+}
+function originalPathAllowed(path: string, issueId: string, issue: FirebaseFirestore.DocumentData) {
+  const current = `complaints/${issue.userId}/${issueId}/`;
+  return path.startsWith(current) && /^evidence_[\w-]+\.(jpg|jpeg|png|webp)$/.test(path.slice(current.length)) && !path.includes('..');
+}
+async function downloadBounded(path: string, max: number, mediaPrefix: string) {
+  const file = getAdminStorage().file(path);
+  const [metadata] = await file.getMetadata();
+  const size = Number(metadata.size);
+  if (!Number.isFinite(size) || size <= 0 || size > max || !metadata.contentType?.startsWith(mediaPrefix)) throw new Error('Evidence size/type is invalid.');
+  // Pin to immutable generation to avoid retrieving different bytes after checking metadata.
+  const pinned = getAdminStorage().file(path, { generation: metadata.generation });
+  const [bytes] = await pinned.download();
+  if (bytes.length !== size || bytes.length > max) throw new Error('Evidence changed during read.');
+  return { bytes, metadata };
+}
+async function originalEvidence(issueId: string, issue: FirebaseFirestore.DocumentData): Promise<Buffer | null> {
+  try {
+    if (typeof issue.imageStoragePath === 'string' && originalPathAllowed(issue.imageStoragePath, issueId, issue)) {
+      const { bytes } = await downloadBounded(issue.imageStoragePath, MAX_IMAGE, 'image/');
+      return (await validateEvidenceImage(bytes.toString('base64'), undefined, MAX_IMAGE)).bytes;
     }
-    return out;
-  }
+    // Legacy inline data is read from the authorized immutable complaint only. Never fetch a URL supplied in a document/body.
+    if (typeof issue.imageUrl === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(issue.imageUrl)) {
+      return (await validateEvidenceImage(issue.imageUrl, undefined, MAX_IMAGE)).bytes;
+    }
+  } catch { /* missing/corrupt evidence cannot pass Gate 2 */ }
   return null;
 }
 
-/**
- * Fetches an issue document via Firestore REST API using the caller's Firebase ID token.
- * Works on both Starter Tier (no IAM needed) and Blaze Tier while enforcing firestore.rules.
- */
-async function verifyFirebaseIdTokenRest(authHeader: string | null): Promise<{
-  verified: boolean;
-  decoded: { uid: string; email?: string } | null;
-}> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return { verified: false, decoded: null };
-  }
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || defaultConfig.apiKey;
-  if (!idToken || !apiKey) {
-    return { verified: false, decoded: null };
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
+// A recording ticket binds an authenticated, currently assigned authority to a server timestamp.
+// Ordinary browser GPS and video remain untrusted device inputs; this is not hardware attestation.
+export async function PUT(req: NextRequest) {
   try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-        signal: controller.signal,
+    const actor = await requireActor(req, ['authority']);
+    const body = await readJson(req);
+    const issueId = readId(body.issueId, 'issueId');
+    const gps = location(body.authorityLocation);
+    const issueRef = actor.db.collection('issues').doc(issueId);
+    const attemptRef = actor.db.collection('resolutionAttempts').doc(randomUUID());
+    const now = new Date().toISOString();
+    await consumeRequestQuota(actor, 'recording', 6, 60_000);
+    await actor.db.runTransaction(async tx => {
+      await assertActorRole(tx, actor, ['authority']);
+      const snap = await tx.get(issueRef);
+      if (!snap.exists) throw new HttpError(404, 'Complaint not found.');
+      const issue = snap.data()!;
+      assertAssigned(actor, issue);
+      checkState(issue);
+      if (typeof issue.activeRveAttemptId === 'string') {
+        const active = await tx.get(actor.db.collection('resolutionAttempts').doc(issue.activeRveAttemptId));
+        if (active.data()?.state === 'processing' && Date.now() - Date.parse(active.data()?.serverReceiptTimestamp) < 120000) throw new HttpError(409, 'Verification already running. Please wait.');
       }
-    );
-    if (!res.ok) return { verified: false, decoded: null };
-    const data = await res.json();
-    const user = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!user?.localId) return { verified: false, decoded: null };
-    return {
-      verified: true,
-      decoded: { uid: String(user.localId), email: user.email ? String(user.email) : undefined },
-    };
-  } catch {
-    return { verified: false, decoded: null };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchIssueViaRest(
-  issueId: string,
-  authHeader: string | null
-): Promise<Record<string, any> | null> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const projectId = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || defaultConfig.projectId;
-  const databaseId = process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID || defaultConfig.firestoreDatabaseId || '(default)';
-  const encodedId = encodeURIComponent(issueId);
-  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${encodeURIComponent(databaseId)}/documents/issues/${encodedId}`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: authHeader },
-      signal: controller.signal,
+      tx.create(attemptRef, { issueId, authorityUid: actor.uid, startedAt: now, authorityLocation: gps, state: 'recording' });
+      tx.update(issueRef, {activeRveAttemptId:attemptRef.id});
     });
-    if (!res.ok) return null;
-    const json = await res.json();
-    if (!json || !json.fields) return null;
-    return decodeFirestoreValue({ mapValue: { fields: json.fields } });
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+    return NextResponse.json({ success: true, attemptId: attemptRef.id, captureTimestamp: now });
+  } catch (err) { return apiError(err); }
 }
 
-/**
- * Resolution Verification Engine (RVE) API Route (Phase 6 & 7)
- * Accepts:
- *  - multipart/form-data: includes recorded 30s resolution video Blob/File + metadata JSON
- *  - application/json: includes pre-extracted keyframes or storage metadata
- *
- * Strictly executes 3 sequential binary gates via lib/rve:
- *  Gate 1: GPS Geofencing (Haversine <= 20m) -> FAIL stops immediately (before FFmpeg/Gemini)
- *  Gate 2: Timestamp Validation (drift <= tolerance) -> FAIL stops immediately
- *  Gate 3: Gemini 2.5 Flash Keyframe Analysis -> Strict JSON schema validation
- *
- * Decision:
- *  PASS + PASS + PASS = VERIFIED -> Resolved & Closed
- *  ANY FAIL = REJECTED -> Manual Verification Queue
- */
 export async function POST(req: NextRequest) {
   try {
-    const serverTimestampIso = new Date().toISOString();
+    const actor = await requireActor(req, ['authority']);
+    const received = new Date().toISOString();
     const contentType = req.headers.get('content-type') || '';
-    const authHeader = req.headers.get('authorization');
-
-    // Verify caller Firebase ID Token when provided (bounded timeout)
-    const authCheck = await verifyFirebaseIdTokenRest(authHeader);
-
-    let issueId = '';
-    let authorityUid = authCheck.decoded?.uid || '';
-    let authorityEmail = authCheck.decoded?.email || '';
-    let authorityLocation: { latitude?: number | null; longitude?: number | null; address?: string; timestamp?: string } = {};
-    let citizenLocation: { latitude?: number | null; longitude?: number | null; address?: string } = {};
-    let issueDetails: any = {};
-    let captureTimestamp: string | null = null;
-    let videoStorageUrl: string | null = null;
-    let videoStoragePath: string | null = null;
-    let clientFramesBase64: string[] = [];
-    let uploadedVideoFile: File | null = null;
-    let keyframesBase64: string[] = [];
-    let keyframeExtractionError: string | null = null;
-
+    const len = Number(req.headers.get('content-length'));
+    if (len > MAX_REQUEST) throw new HttpError(413, 'Resolution request too large. Use private video storage.');
+    let meta: Record<string, unknown>;
+    let directVideo: File | null = null;
     if (contentType.includes('multipart/form-data')) {
-      const formData = await req.formData();
-      const metadataRaw = formData.get('metadata');
-      const meta = typeof metadataRaw === 'string' ? JSON.parse(metadataRaw) : {};
-
-      issueId = String(meta.issueId || meta.complaintId || '');
-      authorityUid = authorityUid || String(meta.authorityUid || '');
-      authorityEmail = authorityEmail || String(meta.authorityEmail || 'authority@crowdcivic.org');
-      authorityLocation = meta.authorityLocation || {};
-      citizenLocation = meta.citizenLocation || {};
-      issueDetails = meta.issueDetails || {};
-      captureTimestamp = meta.captureTimestamp ?? authorityLocation?.timestamp ?? null;
-      videoStorageUrl = meta.videoStorageUrl || null;
-      videoStoragePath = meta.videoStoragePath || null;
-
-      if (Array.isArray(meta.videoFramesBase64)) {
-        clientFramesBase64 = meta.videoFramesBase64
-          .filter((f: unknown): f is string => typeof f === 'string' && f.length > 200)
-          .map((f: string) => f.replace(/^data:image\/\w+;base64,/, '').trim());
-      }
-
-      const videoFile = formData.get('video');
-      if (videoFile && typeof (videoFile as Blob).arrayBuffer === 'function') {
-        uploadedVideoFile = videoFile as File;
-      }
+      if (!req.body) throw new HttpError(400, 'Missing video body.');
+      const reader = req.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total=0;
+      try {
+        while (true) {
+          const {done,value}=await reader.read();
+          if(done) break;
+          total+=value.byteLength;
+          if(total>MAX_REQUEST) {await reader.cancel();throw new HttpError(413,'Resolution request too large.');}
+          chunks.push(value);
+        }
+      } finally { reader.releaseLock(); }
+      let form: FormData;
+      try { form=await new Response(Buffer.concat(chunks),{headers:{'Content-Type':contentType}}).formData(); }
+      catch {throw new HttpError(400,'Invalid multipart body.');}
+      const raw = form.get('metadata');
+      if (typeof raw !== 'string' || raw.length > 16384) throw new HttpError(400, 'Invalid metadata.');
+      try { meta = JSON.parse(raw); } catch { throw new HttpError(400, 'Invalid metadata JSON.'); }
+      const file = form.get('video');
+      if (file instanceof File && file.size > 0 && file.size <= 4 * 1024 * 1024 && /^video\/(webm|mp4)(?:;.*)?$/.test(file.type)) directVideo = file;
     } else {
-      const body = await req.json();
-      issueId = String(body.issueId || body.complaintId || body.issueDetails?.id || '');
-      authorityUid = authorityUid || String(body.authorityUid || '');
-      authorityEmail = authorityEmail || String(body.authorityEmail || 'authority@crowdcivic.org');
-      authorityLocation = body.authorityLocation || {};
-      citizenLocation = body.citizenLocation || {};
-      issueDetails = body.issueDetails || {};
-      captureTimestamp = body.captureTimestamp ?? authorityLocation?.timestamp ?? null;
-      videoStorageUrl = body.videoStorageUrl || null;
-      videoStoragePath = body.videoStoragePath || null;
-      if (Array.isArray(body.videoFramesBase64)) {
-        clientFramesBase64 = body.videoFramesBase64
-          .filter((f: unknown): f is string => typeof f === 'string' && f.length > 200)
-          .map((f: string) => f.replace(/^data:image\/\w+;base64,/, '').trim());
-      }
+      meta = await readJson(req, 65536);
     }
-
-    if (!issueId) {
-      return NextResponse.json(
-        { success: false, error: 'Missing complaint/issue ID for RVE verification.' },
-        { status: 400 }
-      );
-    }
-
-    // Fetch authoritative complaint snapshot from Firestore via REST (authenticated as caller) or Admin SDK
-    const dbIssueData: any = await fetchIssueViaRest(issueId, authHeader);
-
-    const effectiveTicketId = dbIssueData?.ticketId || issueDetails?.ticketId || issueId;
-    const previousStatus = dbIssueData?.status || 'In Progress';
-    const effectiveCategory = dbIssueData?.category || issueDetails?.category || 'Civic Issue';
-    const effectiveTitle = dbIssueData?.title || issueDetails?.title || 'Reported Issue';
-    const effectiveDescription = dbIssueData?.description || issueDetails?.description || '';
-    const originalImageUrl = dbIssueData?.imageUrl || issueDetails?.imageUrl || '';
-    const originalDetections: RFDETRDetection[] =
-      dbIssueData?.aiAnalysis?.rfdetrDetections ||
-      dbIssueData?.aiAnalysis?.roboflowDetections ||
-      issueDetails?.rfdetrDetections ||
-      [];
-    const detectedDefectClass =
-      dbIssueData?.aiAnalysis?.customVisionDetectedClass || issueDetails?.detectedDefectClass || effectiveCategory;
-
-    const authoritativeComplaintLoc = dbIssueData?.location || citizenLocation;
-
-    // Fast pre-check Gate 1 BEFORE running FFmpeg or downloading original image
-    // so out-of-geofence (>20m) or missing-GPS submissions return immediately in <300ms.
-    const gate1Preview = runGate1Geofence({
-      authorityLat: authorityLocation?.latitude ?? null,
-      authorityLon: authorityLocation?.longitude ?? null,
-      complaintLat: authoritativeComplaintLoc?.latitude ?? null,
-      complaintLon: authoritativeComplaintLoc?.longitude ?? null,
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new HttpError(400, 'Invalid metadata.');
+    const issueId = readId(meta.issueId, 'issueId');
+    const attemptId = readId(meta.attemptId, 'attemptId');
+    const issueRef = actor.db.collection('issues').doc(issueId);
+    const attemptRef = actor.db.collection('resolutionAttempts').doc(attemptId);
+    // Claim exactly one processing attempt. Concurrent/replayed requests cannot run Gate 3 twice.
+    const {issue, attempt} = await actor.db.runTransaction(async tx => {
+      await assertActorRole(tx, actor, ['authority']);
+      const [issueSnap, attemptSnap] = await Promise.all([tx.get(issueRef), tx.get(attemptRef)]);
+      if (!issueSnap.exists) throw new HttpError(404, 'Complaint not found.');
+      const issue = issueSnap.data()!;
+      assertAssigned(actor, issue);
+      checkState(issue);
+      const attempt = attemptSnap.data();
+      if (!attempt || attempt.authorityUid !== actor.uid || attempt.issueId !== issueId || attempt.state !== 'recording' || issue.activeRveAttemptId !== attemptId) throw new HttpError(409, 'Start a fresh recording before submitting verification.');
+      const elapsed = Date.parse(received) - Date.parse(attempt.startedAt);
+      if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > ATTEMPT_MAX_AGE) throw new HttpError(409, 'Recording ticket expired. Record again.');
+      tx.update(attemptRef, { state: 'processing', serverReceiptTimestamp: received });
+      return {issue, attempt};
     });
-
-    let originalImageBase64: string | null = null;
-
-    if (gate1Preview.passed) {
-      // Only decode video / download original image if Gate 1 passed
-      if (uploadedVideoFile) {
-        if (uploadedVideoFile.size > MAX_FFMPEG_VIDEO_BYTES && clientFramesBase64.length >= 3) {
-          keyframesBase64 = clientFramesBase64;
-        } else {
-          const videoBuffer = Buffer.from(await uploadedVideoFile.arrayBuffer());
-          const extracted = await extractKeyframesFromVideoBuffer(
-            videoBuffer,
-            uploadedVideoFile.name || 'resolution.webm',
-            6
-          );
-          if (extracted.ok && extracted.framesBase64.length >= 3) {
-            keyframesBase64 = extracted.framesBase64;
-          } else {
-            keyframeExtractionError = extracted.error || 'FFmpeg keyframe extraction returned insufficient frames.';
-            keyframesBase64 =
-              clientFramesBase64.length >= extracted.framesBase64.length
-                ? clientFramesBase64
-                : extracted.framesBase64;
-          }
-        }
-      } else {
-        keyframesBase64 = clientFramesBase64;
-      }
-
-      // Fetch original photo bytes if URL is remote Firebase Storage (strict 5s timeout)
-      if (originalImageUrl.startsWith('data:image/')) {
-        originalImageBase64 = originalImageUrl;
-      } else if (originalImageUrl.startsWith('http')) {
-        const imgController = new AbortController();
-        const imgTimer = setTimeout(() => imgController.abort(), 5000);
-        try {
-          const imgRes = await fetch(originalImageUrl, { signal: imgController.signal });
-          if (imgRes.ok) {
-            originalImageBase64 = Buffer.from(await imgRes.arrayBuffer()).toString('base64');
-          }
-        } catch {
-          // non-fatal
-        } finally {
-          clearTimeout(imgTimer);
-        }
-      }
-    } else {
-      // Keep any client keyframes for audit/manual queue preview without spending time on FFmpeg
-      keyframesBase64 = clientFramesBase64;
+    const captureTimestamp = attempt.startedAt as string;
+    const elapsed = Date.parse(received) - Date.parse(captureTimestamp);
+    const gps = location(attempt.authorityLocation);
+    const complaintGps = location(issue.location);
+    // Insufficient GPS precision cannot be an automatic closure; use invalid effective coordinates to fail Gate 1.
+    const eligibleGps = gps.accuracy !== null && gps.accuracy <= 20;
+    const authorityLocation = eligibleGps ? gps : {...gps, latitude: null, longitude: null};
+    const preview = runGate1Geofence({ authorityLat: authorityLocation.latitude, authorityLon: authorityLocation.longitude, complaintLat: complaintGps.latitude, complaintLon: complaintGps.longitude, authorityAccuracyMeters:authorityLocation.accuracy });
+    let videoPath: string | null = null;
+    let videoHash: string | null = null;
+    let originalHash: string | null = null;
+    let frames: string[] = [];
+    let duration: number | undefined;
+    let extractionError: string | null = null;
+    let original: Buffer | null = null;
+    let video: Buffer | null = null;
+    // Keep authorized bounded evidence even for a rejected geofence so admins can review the actual submission.
+    // Client-supplied paths, URLs or keyframes never establish evidence ownership or integrity.
+    if (directVideo) {
+      try {
+        video = Buffer.from(await directVideo.arrayBuffer());
+        const webm = video.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]));
+        const mp4 = video.subarray(4,8).toString('ascii') === 'ftyp';
+        if ((!webm && !mp4) || (webm && !directVideo.type.startsWith('video/webm')) || (mp4 && !directVideo.type.startsWith('video/mp4'))) throw new Error('Invalid video bytes.');
+        const mime = webm ? 'video/webm' : 'video/mp4';
+        videoPath = `resolutions/${issueId}/resolution_${actor.uid}_${Date.now()}.${webm ? 'webm' : 'mp4'}`;
+        await getAdminStorage().file(videoPath).save(video, { resumable: false, metadata: { contentType: mime }, preconditionOpts: { ifGenerationMatch: 0 } });
+        videoHash = sha256(video);
+      } catch { extractionError = 'Video evidence could not be validated or stored. Manual review required.'; video = null; videoPath = null; videoHash = null; }
+    } else { extractionError = 'No bounded server-readable video evidence. Manual review required.'; }
+    if (preview.passed && elapsed >= 29_000 && video && videoPath) {
+      try {
+        const extracted = await extractKeyframesFromVideoBuffer(video, videoPath, 6);
+        if (extracted.ok) { frames = extracted.framesBase64; duration = extracted.durationSeconds; }
+        else extractionError = extracted.error || 'Unable to decode video.';
+      } catch { extractionError = 'Unable to decode video.'; }
+      original = await originalEvidence(issueId, issue);
+      if (original) originalHash = sha256(original);
     }
-
-    // Execute strict sequential 3-Gate RVE
     const rveResult = await executeRVE({
-      complaintId: issueId,
-      ticketId: effectiveTicketId,
-      category: effectiveCategory,
-      title: effectiveTitle,
-      description: effectiveDescription,
-      originalImageBase64,
-      originalDetections,
-      detectedDefectClass,
-      complaintLocation: {
-        latitude: authoritativeComplaintLoc?.latitude ?? null,
-        longitude: authoritativeComplaintLoc?.longitude ?? null,
-        address: authoritativeComplaintLoc?.address || '',
-      },
-      authorityLocation: {
-        latitude: authorityLocation?.latitude ?? null,
-        longitude: authorityLocation?.longitude ?? null,
-        address: authorityLocation?.address || '',
-      },
-      videoTimestamp: captureTimestamp,
-      serverTimestampIso,
-      keyframesBase64,
+      complaintId: issueId, ticketId: issue.ticketId || issueId, category: issue.category || 'Civic Issue',
+      title: issue.title || 'Reported Issue', description: issue.description || '',
+      originalImageBase64: original?.toString('base64') || null,
+      originalDetections: issue.aiAnalysis?.rfdetrDetections || issue.aiAnalysis?.roboflowDetections || [],
+      detectedDefectClass: issue.aiAnalysis?.customVisionDetectedClass || issue.category,
+      complaintLocation: complaintGps, authorityLocation, videoTimestamp: captureTimestamp,
+      serverTimestampIso: received, keyframesBase64: frames, videoDurationSeconds: duration,
+      framesDerivedFromVideo: !!videoPath && !!videoHash && elapsed >= 29_000 && !extractionError,
     });
-
-    const isVerified = rveResult.finalOutcome === 'Verified';
-    const newStatus = isVerified ? 'Resolved' : 'Rejected';
-
-    const verificationRecord = {
-      complaintId: issueId,
-      ticketId: effectiveTicketId,
-      authorityUid: authorityUid || 'authority_official',
-      authorityEmail,
-      videoStorageUrl,
-      videoStoragePath,
-      uploadGps: {
-        latitude: authorityLocation?.latitude ?? null,
-        longitude: authorityLocation?.longitude ?? null,
-        address: authorityLocation?.address || '',
-      },
-      videoTimestamp: captureTimestamp,
-      serverReceiptTimestamp: serverTimestampIso,
-      extractedKeyframesCount: keyframesBase64.length,
-      keyframeExtractionError,
-      rveResult,
-      finalOutcome: rveResult.finalOutcome,
-      createdAt: serverTimestampIso,
-    };
-
-    const backwardCompatibleAudit = {
-      ...rveResult,
-      final_outcome: rveResult.finalOutcome,
-      isAuthentic: isVerified,
-      visualResolutionMatch: isVerified,
-      confidenceScore:
-        rveResult.gates.gate3_gemini_keyframe.frame_confidence !== null
-          ? Math.round(rveResult.gates.gate3_gemini_keyframe.frame_confidence * 100)
-          : 0,
-      locationMatchScore:
-        rveResult.gates.gate3_gemini_keyframe.location_match_confidence !== null
-          ? Math.round(rveResult.gates.gate3_gemini_keyframe.location_match_confidence * 100)
-          : 0,
-      verificationSummary: rveResult.summary,
-      detectedFixes: isVerified
-        ? [
-            `Gate 1 GPS Geofence: ${rveResult.gates.gate1_geofence.distanceMeters}m (≤ ${rveResult.gates.gate1_geofence.thresholdMeters}m)`,
-            `Gate 2 Timestamp Drift: ${rveResult.gates.gate2_timestamp.driftSeconds}s`,
-            `Gate 3 Repair Quality: ${rveResult.gates.gate3_gemini_keyframe.repair_quality}`,
-          ]
-        : [],
-      rejectionReason: isVerified ? null : rveResult.summary,
-    };
-
-    const issueUpdatePayload: Record<string, any> = {
-      status: newStatus,
-      rveOutcome: rveResult.finalOutcome,
-      resolutionAiAudit: backwardCompatibleAudit,
-      manualReviewQueue: !isVerified,
-      isDisputed: !isVerified,
-      resolutionVideoUrl: videoStorageUrl,
-      resolutionVideoPath: videoStoragePath,
-      updatedAt: serverTimestampIso,
-    };
-
-    if (isVerified) {
-      issueUpdatePayload.resolvedAt = serverTimestampIso;
-      issueUpdatePayload.resolvedBy = authorityEmail;
-      if (keyframesBase64.length > 0) {
-        issueUpdatePayload.resolutionVideoFrames = [`data:image/jpeg;base64,${keyframesBase64[0]}`];
+    const verified = rveResult.finalOutcome === 'Verified';
+    const newStatus = verified ? 'Resolved' : 'Rejected';
+    const ticketId = issue.ticketId || issueId;
+    const verification = {...rveResult, final_outcome: rveResult.finalOutcome, isAuthentic: verified, visualResolutionMatch: verified,
+      confidenceScore: Math.round((rveResult.gates.gate3_gemini_keyframe.frame_confidence || 0) * 100),
+      locationMatchScore: Math.round((rveResult.gates.gate3_gemini_keyframe.location_match_confidence || 0) * 100),
+      verificationSummary: rveResult.summary, detectedFixes: verified ? ['All three verification gates passed.'] : [], rejectionReason: verified ? null : rveResult.summary};
+    const record = { complaintId: issueId, ticketId, authorityUid: actor.uid, authorityEmail: actor.email, videoStoragePath: videoPath, videoHash, originalHash, attemptId,
+      uploadGps: gps, videoTimestamp: captureTimestamp, serverReceiptTimestamp: received, durationSeconds: duration ?? null, extractedKeyframesCount: frames.length,
+      keyframeExtractionError: extractionError, rveResult, finalOutcome: rveResult.finalOutcome, createdAt: received };
+    const update = {status: newStatus, rveOutcome: rveResult.finalOutcome, resolutionAiAudit: verification, manualReviewQueue: !verified, isDisputed: !verified,
+      activeRveAttemptId: null, manualQueueItemId: verified ? null : attemptId, resolutionVideoPath: videoPath, resolutionVideoUrl: null, updatedAt: received, resolvedAt: verified ? received : null, resolvedBy: verified ? actor.email : null,
+      statusHistory: [...(Array.isArray(issue.statusHistory) ? issue.statusHistory.slice(-99) : []), {previousStatus: issue.status, newStatus, actorUid: actor.uid, actorEmail: actor.email, actorRole: 'rve', timestamp: received, notes: rveResult.summary}]};
+    // All authoritative writes happen in one transaction. Recheck role, ownership, exact state/version and claimed attempt after inference.
+    await actor.db.runTransaction(async tx => {
+      await assertActorRole(tx, actor, ['authority']);
+      const [current, claimed] = await Promise.all([tx.get(issueRef), tx.get(attemptRef)]);
+      if (!current.exists || current.data()?.activeRveAttemptId !== attemptId || claimed.data()?.state !== 'processing') throw new HttpError(409, 'Complaint changed during verification. Record again.');
+      assertAssigned(actor, current.data()!); checkState(current.data()!);
+      // Unrelated community votes/support cannot affect verification; compare only authoritative case/evidence fields.
+      const stateKeys = ['status','assignedAuthorityUid','location','imageUrl','imageStoragePath','title','category','description','aiAnalysis','statusHistory'];
+      if (stateKeys.some(key => JSON.stringify(current.data()?.[key]) !== JSON.stringify(issue[key]))) throw new HttpError(409,'Complaint evidence changed during verification. Record again.');
+      tx.update(issueRef, update);
+      tx.update(attemptRef, {state: 'completed', completedAt: received, finalOutcome: rveResult.finalOutcome});
+      tx.create(actor.db.collection('resolutionVerifications').doc(attemptId), record);
+      tx.create(actor.db.collection('auditLogs').doc(), { timestamp: received,userId: actor.uid,actorId: actor.uid,email: actor.email,role:'authority',actorRole:'authority',complaintId:issueId,ticketId,
+        previousState:issue.status,newState:newStatus,action:verified?'RVE_VERIFIED':'RVE_REJECTED',portal:'rve',status:verified?'SUCCESS':'DENIED',details:rveResult.summary });
+      if (!verified) tx.create(actor.db.collection('manualVerificationQueue').doc(attemptId), { complaintId:issueId,ticketId,title:issue.title||'',category:issue.category||'',department:issue.department||'Municipal Dept',authorityUid:actor.uid,authorityEmail:actor.email,
+        failureGate:rveResult.failureGate,rejectionReason:rveResult.summary,potentiallyTamperedEvidence:rveResult.gates.gate2_timestamp.potentiallyTamperedEvidence,rveResult,videoStoragePath:videoPath,sampleKeyframes:frames.slice(0,1).filter(f=>f.length<=150000).map(f=>`data:image/jpeg;base64,${f}`),keyframeExtractionError:extractionError,reviewStatus:'Pending Review',createdAt:received });
+      for (const recipient of [{uid: issue.userId, role:'citizen'}, {uid:actor.uid,role:'authority'}]) {
+        if (typeof recipient.uid !== 'string' || !recipient.uid) continue;
+        tx.create(actor.db.collection('notifications').doc(), {recipientUid:recipient.uid,recipientRole:recipient.role,complaintId:issueId,ticketId,title: verified ? `Issue ${ticketId} Verified & Resolved` : `Resolution Check Rejected for ${ticketId}`,message:rveResult.summary,type:verified?'RVE_VERIFIED':'RVE_REJECTED',read:false,createdAt:received});
       }
-    }
-
-    const auditEntry = {
-      timestamp: serverTimestampIso,
-      userId: authorityUid || authorityEmail,
-      actorId: authorityUid || authorityEmail,
-      email: authorityEmail,
-      role: 'authority',
-      actorRole: 'authority',
-      complaintId: issueId,
-      ticketId: effectiveTicketId,
-      previousState: previousStatus,
-      newState: newStatus,
-      action: isVerified ? 'RVE_VERIFIED' : 'RVE_REJECTED',
-      portal: 'rve',
-      status: isVerified ? 'SUCCESS' : 'DENIED',
-      details: String(rveResult.summary || '').slice(0, 1800),
-      verificationDetails: {
-        gate1Passed: rveResult.gates.gate1_geofence.passed,
-        gate1DistanceMeters: rveResult.gates.gate1_geofence.distanceMeters,
-        gate2Passed: rveResult.gates.gate2_timestamp.passed,
-        gate2Executed: rveResult.gates.gate2_timestamp.executed,
-        gate3Passed: rveResult.gates.gate3_gemini_keyframe.passed,
-        gate3Executed: rveResult.gates.gate3_gemini_keyframe.executed,
-        failureGate: rveResult.failureGate,
-      },
-    };
-
-    const manualQueueItem = !isVerified
-      ? {
-          complaintId: issueId,
-          ticketId: effectiveTicketId,
-          title: effectiveTitle,
-          category: effectiveCategory,
-          department: dbIssueData?.department || 'Municipal Dept',
-          authorityUid: authorityUid || 'authority_official',
-          authorityEmail,
-          failureGate: rveResult.failureGate,
-          rejectionReason: rveResult.summary,
-          potentiallyTamperedEvidence: rveResult.gates.gate2_timestamp.potentiallyTamperedEvidence,
-          rveResult,
-          videoStorageUrl,
-          originalImageUrl,
-          sampleKeyframes: keyframesBase64.slice(0, 3).map((k) => `data:image/jpeg;base64,${k}`),
-          reviewStatus: 'Pending Review',
-          createdAt: serverTimestampIso,
-        }
-      : null;
-
-    const citizenUid = dbIssueData?.userId || '';
-    const notificationsToCreate: any[] = [];
-    if (citizenUid) {
-      notificationsToCreate.push({
-        recipientUid: citizenUid,
-        recipientRole: 'citizen',
-        complaintId: issueId,
-        ticketId: effectiveTicketId,
-        title: (isVerified
-          ? `Issue ${effectiveTicketId} Verified & Resolved`
-          : `Resolution Check Rejected for ${effectiveTicketId}`
-        ).slice(0, 190),
-        message: isVerified
-          ? `The 3-gate AI Resolution Verification Engine verified the repair for "${effectiveTitle}".`
-          : `An authority closure submission for "${effectiveTitle}" failed RVE (${rveResult.failureGate}) and was routed to Admin Manual Review.`,
-        type: isVerified ? 'RVE_VERIFIED' : 'RVE_REJECTED',
-        read: false,
-        createdAt: serverTimestampIso,
-      });
-    }
-    notificationsToCreate.push({
-      recipientUid: authorityUid || 'ALL_AUTHORITIES',
-      recipientRole: 'authority',
-      complaintId: issueId,
-      ticketId: effectiveTicketId,
-      title: (isVerified
-        ? `RVE Approved: ${effectiveTicketId}`
-        : `RVE Rejected: ${effectiveTicketId}`
-      ).slice(0, 190),
-      message: rveResult.summary,
-      type: isVerified ? 'RVE_VERIFIED' : 'RVE_REJECTED',
-      read: false,
-      createdAt: serverTimestampIso,
     });
-
-    // Attempt server-side Admin SDK persistence with a strict 3s timeout.
-    // On Starter Tier projects without IAM permissions, immediately delegate persistence
-    // to the authenticated Authority client instead of hanging on unauthenticated Node SDK calls.
-    const persistedVia = 'client_required' as const;
-
-    return NextResponse.json({
-      success: true,
-      verification: backwardCompatibleAudit,
-      rveResult,
-      finalOutcome: rveResult.finalOutcome,
-      statusUpdated: newStatus,
-      distanceMeters: rveResult.gates.gate1_geofence.distanceMeters,
-      extractedKeyframesCount: keyframesBase64.length,
-      persistedVia,
-      ...(persistedVia === 'client_required'
-        ? {
-            persistencePayloads: {
-              issueUpdatePayload,
-              verificationRecord,
-              auditEntry,
-              manualQueueItem,
-              notificationsToCreate,
-            },
-          }
-        : {}),
-    });
-  } catch (err: any) {
-    console.error('Error in /api/verify-resolution:', err);
-    return NextResponse.json(
-      {
-        success: false,
-        error: err?.message || 'Server error during Resolution Verification Engine execution.',
-      },
-      { status: 500 }
-    );
-  }
+    return NextResponse.json({success:true,verification,rveResult,finalOutcome:rveResult.finalOutcome,statusUpdated:newStatus,distanceMeters:rveResult.gates.gate1_geofence.distanceMeters,extractedKeyframesCount:frames.length,persistedVia:'server'});
+  } catch (err) { return apiError(err); }
 }

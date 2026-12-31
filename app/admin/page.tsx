@@ -11,15 +11,14 @@ import {
   OperationType,
 } from '@/lib/firebase';
 import { signOut, onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { collection, getDocs, doc, updateDoc, setDoc, getDoc, deleteDoc, query, where } from 'firebase/firestore';
+import { collection, getDocs, query, where } from 'firebase/firestore';
+import { readPortalRole, reauthenticatePassword } from '@/lib/client-auth';
+import { getEvidenceUrl } from '@/lib/storage';
 import {
   getSecurityAuditLogs,
-  logSecurityEvent,
   AuditLogEntry,
-  DEFAULT_PIN_ADMIN,
 } from '@/lib/audit';
 import { LanguageSelector, useLanguage } from '@/lib/LanguageContext';
-import { PinBoxInput } from '@/components/PinBoxInput';
 import { StatusDot } from '@/components/StatusIndicator';
 import { motion } from 'motion/react';
 import {
@@ -90,6 +89,7 @@ interface AdminIssueReport {
   duplicateCount?: number;
   isDuplicate?: boolean;
   parentId?: string | null;
+  assignedAuthorityUid?: string;
   adminFlagged?: boolean;
   adminFlagReason?: string;
   resolutionProofUrl?: string;
@@ -110,6 +110,7 @@ interface ManualQueueItem {
   potentiallyTamperedEvidence?: boolean;
   rveResult?: RVEResult;
   videoStorageUrl?: string;
+  videoStoragePath?: string | null;
   originalImageUrl?: string;
   sampleKeyframes?: string[];
   reviewStatus: 'Pending Review' | 'Approved by Admin' | 'Returned for Rework';
@@ -157,6 +158,9 @@ export default function AdminDashboard() {
   const [loadingIssues, setLoadingIssues] = useState(false);
   const [adminDeleteModal, setAdminDeleteModal] = useState<{ issueId: string; ticketId: string } | null>(null);
   const [deletingIssue, setDeletingIssue] = useState(false);
+  const [archivePassword, setArchivePassword] = useState('');
+  const [assigneeByIssue, setAssigneeByIssue] = useState<Record<string,string>>({});
+  const [assigningIssue, setAssigningIssue] = useState<string | null>(null);
   const [searchIssueQuery, setSearchIssueQuery] = useState('');
   const [issueFilter, setIssueFilter] = useState<'ALL' | 'DISPUTED' | 'FLAGGED' | 'RESOLVED'>('ALL');
   const [issuesPage, setIssuesPage] = useState(1);
@@ -171,6 +175,8 @@ export default function AdminDashboard() {
   const [reviewPin, setReviewPin] = useState('');
   const [reviewError, setReviewError] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
+  const [reviewVideoUrl, setReviewVideoUrl] = useState<string | null>(null);
+  const [reviewEvidenceError, setReviewEvidenceError] = useState('');
 
   // Geospatial Heatmap Selection
   const [selectedHeatmapIssue, setSelectedHeatmapIssue] = useState<AdminIssueReport | null>(null);
@@ -185,7 +191,7 @@ export default function AdminDashboard() {
   const [provError, setProvError] = useState('');
   const [provisioningAuth, setProvisioningAuth] = useState(false);
 
-  // Admin 2FA PIN Modal State
+  // Confirm your admin password Modal State
   const [showAdminPinModal, setShowAdminPinModal] = useState(false);
   const [adminPinInput, setAdminPinInput] = useState('');
   const [adminPinError, setAdminPinError] = useState('');
@@ -195,9 +201,27 @@ export default function AdminDashboard() {
     newRole: 'citizen' | 'authority' | 'admin';
   } | null>(null);
 
+  const [pendingAdminAction, setPendingAdminAction] = useState<{title: string; detail: string; execute: (token: string) => Promise<void>} | null>(null);
+  const [confirmingAdminAction, setConfirmingAdminAction] = useState(false);
+
+  const requestAdminAction = (title: string, detail: string, execute: (token: string) => Promise<void>) => {
+    setPendingUserUpdate(null);
+    setPendingAdminAction({ title, detail, execute });
+    setAdminPinInput('');
+    setAdminPinError('');
+    setShowAdminPinModal(true);
+  };
+
   // Role verification guard
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (activeUser) => {
+      setLoading(true);
+      setAuditLogs([]);
+      setUsersList([]);
+      setIssuesList([]);
+      setManualQueue([]);
+      setReviewingQueueItem(null);
+      setSelectedIssueComments(null);
       if (!activeUser) {
         if (typeof window !== 'undefined') {
           localStorage.removeItem('user_role');
@@ -212,61 +236,15 @@ export default function AdminDashboard() {
       setCurrentUser(effUser);
 
       try {
-        let userRole: string | null = null;
-        if (effUser.uid) {
-          try {
-            const userDoc = await getDoc(doc(db, 'users', effUser.uid));
-            if (userDoc.exists()) {
-              userRole = userDoc.data().role;
-            }
-          } catch (docErr) {
-            console.warn('Notice: Firestore user document fetch offline, fallback to local session:', docErr);
-          }
-        }
-        if (!userRole && effUser.email) {
-          try {
-            const q = query(collection(db, 'users'), where('email', '==', effUser.email.toLowerCase()));
-            const snap = await getDocs(q);
-            if (!snap.empty) {
-              userRole = snap.docs[0].data().role;
-            }
-          } catch (queryErr) {
-            console.warn('Notice: Firestore user query offline:', queryErr);
-          }
-        }
-
-        if (!userRole) {
-          const cachedUid = typeof window !== 'undefined' ? localStorage.getItem('user_uid') : null;
-          const cachedRole =
-            typeof window !== 'undefined' && cachedUid === effUser.uid
-              ? localStorage.getItem('user_role')
-              : null;
-          userRole = cachedRole || 'citizen';
-          try {
-            const nowIso = new Date().toISOString();
-            await setDoc(
-              doc(db, 'users', effUser.uid),
-              {
-                uid: effUser.uid,
-                email: (effUser.email || 'user@example.com').toLowerCase(),
-                name: (effUser.displayName || (effUser.email || 'user').split('@')[0]).slice(0, 120),
-                role: userRole,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-              },
-              { merge: true }
-            );
-          } catch (setErr) {
-            console.warn('Notice: Firestore profile setDoc offline:', setErr);
-          }
-        }
-
+        const userRole = await readPortalRole(effUser);
+        if (auth.currentUser?.uid !== effUser.uid) return;
         if (userRole !== 'admin') {
-          router.push(userRole === 'authority' ? '/authority' : '/citizen');
+          router.replace(userRole === 'authority' ? '/authority' : '/citizen');
           return;
         }
-      } catch (err) {
-        console.warn('Admin role verification error:', err);
+      } catch {
+        router.replace('/');
+        return;
       }
 
       setLoading(false);
@@ -279,6 +257,30 @@ export default function AdminDashboard() {
     return () => unsubscribe();
   }, [router]);
 
+  // Pending queue items can only inspect the private evidence served for that complaint.
+  // Historical queue items cannot accidentally show a newer attempt's video.
+  useEffect(() => {
+    const item = reviewingQueueItem;
+    let cancelled = false;
+    let privateUrl: string | null = null;
+    setReviewVideoUrl(null);
+    setReviewEvidenceError('');
+    if (item?.reviewStatus === 'Pending Review' && item.videoStoragePath) {
+      getEvidenceUrl(item.complaintId, 'video').then(url => {
+        if (!url.startsWith('blob:')) throw new Error('No authorized video available.');
+        privateUrl = url;
+        if (cancelled) URL.revokeObjectURL(url);
+        else setReviewVideoUrl(url);
+      }).catch(() => {
+        if (!cancelled) setReviewEvidenceError('Original video unavailable. Do not approve without sufficient evidence.');
+      });
+    }
+    return () => {
+      cancelled = true;
+      if (privateUrl) URL.revokeObjectURL(privateUrl);
+    };
+  }, [reviewingQueueItem]);
+
   // Fetch Community Issues & Verification Votes (filtered by status for Firestore rule compliance)
   const fetchIssues = async () => {
     setLoadingIssues(true);
@@ -288,6 +290,7 @@ export default function AdminDashboard() {
       const fetched: AdminIssueReport[] = [];
       snap.forEach((docSnap) => {
         const data = docSnap.data();
+        if (data.archivedAt) return;
         fetched.push({
           id: docSnap.id,
           ticketId: data.ticketId || docSnap.id,
@@ -302,6 +305,7 @@ export default function AdminDashboard() {
           voteStats: data.voteStats,
           communityVotes: data.communityVotes || [],
           isDisputed: data.isDisputed || false,
+          assignedAuthorityUid: data.assignedAuthorityUid,
           adminFlagged: data.adminFlagged || false,
           adminFlagReason: data.adminFlagReason || '',
           resolutionProofUrl: data.resolutionProofUrl,
@@ -348,21 +352,19 @@ export default function AdminDashboard() {
     setSubmittingReview(true);
 
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
+      const idToken = await reauthenticatePassword(reviewPin);
+      setReviewPin('');
       const res = await fetch('/api/admin/manual-review', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           queueItemId: reviewingQueueItem.id,
           complaintId: reviewingQueueItem.complaintId,
           decision: reviewDecision,
           reviewNotes,
-          adminPin: reviewPin.trim(),
-          adminUid: currentUser?.uid || 'admin_user',
-          adminEmail: currentUser?.email || 'admin@crowdcivic.org',
         }),
       });
       const data = await res.json();
@@ -382,6 +384,7 @@ export default function AdminDashboard() {
       fetchIssues();
       fetchAuditLogs();
     } catch (err: any) {
+      setReviewPin('');
       setReviewError(err?.message || 'Network error while submitting manual review.');
     } finally {
       setSubmittingReview(false);
@@ -395,21 +398,19 @@ export default function AdminDashboard() {
     setProvisioningAuth(true);
 
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
+      const idToken = await reauthenticatePassword(provPin);
+      setProvPin('');
       const res = await fetch('/api/admin/authority-accounts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           name: provName.trim(),
           email: provEmail.trim(),
           password: provPassword,
           department: provDepartment,
-          adminPin: provPin.trim(),
-          adminUid: currentUser?.uid || 'admin_user',
-          adminEmail: currentUser?.email || 'admin@crowdcivic.org',
         }),
       });
       const data = await res.json();
@@ -432,6 +433,7 @@ export default function AdminDashboard() {
       fetchUsers();
       fetchAuditLogs();
     } catch (err: any) {
+      setProvPin('');
       setProvError(err?.message || 'Network error provisioning authority account.');
     } finally {
       setProvisioningAuth(false);
@@ -439,43 +441,24 @@ export default function AdminDashboard() {
   };
 
   // Toggle Admin Flag on Issue
-  const handleToggleAdminFlag = async (issueId: string, currentFlagged: boolean) => {
-    setActionBanner(null);
-    try {
-      const newFlagState = !currentFlagged;
-      await updateDoc(doc(db, 'issues', issueId), {
-        adminFlagged: newFlagState,
-        isDisputed: newFlagState,
-        adminFlaggedAt: new Date().toISOString(),
+  const handleToggleAdminFlag = (issueId: string, currentFlagged: boolean) => {
+    const newFlagState = !currentFlagged;
+    requestAdminAction('Moderation flag', newFlagState ? 'Flag complaint for governance audit' : 'Clear complaint moderation flag', async token => {
+      const response = await fetch('/api/complaints/transition', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'flag', complaintId: issueId, flag: newFlagState }),
       });
-
-      await logSecurityEvent({
-        userId: currentUser?.uid || 'admin_user',
-        email: currentUser?.email || 'admin@crowdcivic.org',
-        role: 'admin',
-        action: newFlagState ? 'ADMIN_ISSUE_FLAGGED' : 'ADMIN_ISSUE_UNFLAGGED',
-        portal: 'admin',
-        status: 'SUCCESS',
-        details: `Admin ${newFlagState ? 'FLAGGED' : 'CLEARED FLAG ON'} Issue #${issueId} based on community governance audit.`,
-      });
-
-      setActionBanner({
-        type: 'success',
-        message: newFlagState ? 'Issue flagged for governance audit.' : 'Governance flag cleared.',
-      });
-      fetchIssues();
-      fetchAuditLogs();
-    } catch (err) {
-      console.error('Error toggling issue flag:', err);
-      setActionBanner({
-        type: 'error',
-        message: 'Failed to update governance flag. Check your connection and try again.',
-      });
-    }
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || 'Could not update flag.');
+      setActionBanner({ type: 'success', message: newFlagState ? 'Issue flagged for governance audit.' : 'Governance flag cleared.' });
+      await Promise.all([fetchIssues(), fetchAuditLogs()]);
+    });
   };
 
   // Delete Complaint permanently from system
   const handleDeleteIssue = (issueId: string, ticketId: string) => {
+    setArchivePassword('');
     setAdminDeleteModal({ issueId, ticketId });
   };
 
@@ -485,30 +468,30 @@ export default function AdminDashboard() {
     setDeletingIssue(true);
     setActionBanner(null);
     try {
-      await deleteDoc(doc(db, 'issues', issueId));
-      await logSecurityEvent({
-        userId: currentUser?.uid || 'admin_user',
-        email: currentUser?.email || 'admin@crowdcivic.org',
-        role: 'admin',
-        action: 'ADMIN_DELETE_ISSUE',
-        portal: 'admin',
-        status: 'SUCCESS',
-        details: `Admin deleted complaint ticket #${ticketId} (ID: ${issueId})`,
+      const token = await reauthenticatePassword(archivePassword);
+      setArchivePassword('');
+      const response = await fetch('/api/complaints/transition', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'delete', complaintId: issueId, reason: 'Administrative archive of a completed complaint' }),
       });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || 'Could not archive record.');
       setIssuesList((prev) => prev.filter((i) => i.id !== issueId));
       fetchAuditLogs();
       setAdminDeleteModal(null);
       setActionBanner({
         type: 'success',
-        message: `Civic record #${ticketId} permanently deleted.`,
+        message: `Civic record #${ticketId} archived.`,
       });
     } catch (err: any) {
       console.error('Error deleting issue:', err);
       setActionBanner({
         type: 'error',
-        message: `Failed to delete record: ${err.message || 'Unknown error'}`,
+        message: `Failed to archive record: ${err.message || 'Unknown error'}`,
       });
     } finally {
+      setArchivePassword('');
       setDeletingIssue(false);
     }
   };
@@ -543,27 +526,10 @@ export default function AdminDashboard() {
         });
       });
 
-      const demoAccounts: UserRecord[] = [
-        { uid: 'usr_citizen@crowdcivic.org', email: 'citizen@crowdcivic.org', role: 'citizen' },
-        { uid: 'usr_authority@crowdcivic.org', email: 'authority@crowdcivic.org', role: 'authority' },
-        { uid: 'usr_admin@crowdcivic.org', email: 'admin@crowdcivic.org', role: 'admin' },
-      ];
-
-      demoAccounts.forEach((demo) => {
-        if (!fetched.some((f) => f.email === demo.email)) {
-          fetched.push(demo);
-        }
-      });
-
       setUsersList(fetched);
     } catch (err) {
-      const errInfo = buildFirestoreErrorInfo(err, OperationType.LIST, 'users');
-      console.error('Firestore Error: ', JSON.stringify(errInfo));
-      setUsersList([
-        { uid: 'usr_citizen@crowdcivic.org', email: 'citizen@crowdcivic.org', role: 'citizen' },
-        { uid: 'usr_authority@crowdcivic.org', email: 'authority@crowdcivic.org', role: 'authority' },
-        { uid: 'usr_admin@crowdcivic.org', email: 'admin@crowdcivic.org', role: 'admin' },
-      ]);
+      console.error('Could not load registered users:', err);
+      setUsersList([]);
     } finally {
       setLoadingUsers(false);
     }
@@ -571,6 +537,7 @@ export default function AdminDashboard() {
 
   // Initiate Role Change Request
   const handleRequestRoleChange = (targetUid: string, targetEmail: string, newRole: 'citizen' | 'authority' | 'admin') => {
+    setPendingAdminAction(null);
     setPendingUserUpdate({ targetUid, targetEmail, newRole });
     setAdminPinInput('');
     setAdminPinError('');
@@ -580,57 +547,56 @@ export default function AdminDashboard() {
   // Confirm Role Change with 2FA Admin PIN
   const handleConfirmRoleChange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (confirmingAdminAction || (!pendingUserUpdate && !pendingAdminAction)) return;
     setAdminPinError('');
-
-    if (adminPinInput.trim() !== DEFAULT_PIN_ADMIN) {
-      await logSecurityEvent({
-        userId: currentUser?.uid || 'admin_user',
-        email: currentUser?.email || 'admin@crowdcivic.org',
-        role: 'admin',
-        action: 'SECURITY_PIN_FAILED',
-        portal: 'admin',
-        status: 'DENIED',
-        details: `Failed Admin 2FA Passkey PIN attempt for changing user permissions of ${pendingUserUpdate?.targetEmail}`,
-      });
-      setAdminPinError('Invalid System Admin Passkey. Access Denied.');
-      return;
-    }
-
-    if (!pendingUserUpdate) return;
-
+    setConfirmingAdminAction(true);
     try {
-      await setDoc(
-        doc(db, 'users', pendingUserUpdate.targetUid),
-        {
-          email: pendingUserUpdate.targetEmail,
-          role: pendingUserUpdate.newRole,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-
-      await logSecurityEvent({
-        userId: currentUser?.uid || 'admin_user',
-        email: currentUser?.email || 'admin@crowdcivic.org',
-        role: 'admin',
-        action: 'ROLE_PERMISSIONS_CHANGED',
-        portal: 'admin',
-        status: 'SUCCESS',
-        details: `Role permissions for ${pendingUserUpdate.targetEmail} updated to [${pendingUserUpdate.newRole.toUpperCase()}].`,
-      });
-
-      setActionBanner({
-        type: 'success',
-        message: `Updated ${pendingUserUpdate.targetEmail} to ${pendingUserUpdate.newRole} access.`,
-      });
+      const token = await reauthenticatePassword(adminPinInput);
+      setAdminPinInput('');
+      if (pendingAdminAction) {
+        await pendingAdminAction.execute(token);
+      } else if (pendingUserUpdate) {
+        const response = await fetch('/api/admin/roles', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ targetUid: pendingUserUpdate.targetUid, newRole: pendingUserUpdate.newRole }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.error || 'Could not update role.');
+        setActionBanner({ type: 'success', message: `Updated ${pendingUserUpdate.targetEmail} to ${pendingUserUpdate.newRole} access.` });
+        await Promise.all([fetchUsers(), fetchAuditLogs()]);
+      }
       setShowAdminPinModal(false);
       setPendingUserUpdate(null);
-      fetchUsers();
-      fetchAuditLogs();
+      setPendingAdminAction(null);
     } catch (err) {
-      console.error('Error updating user role:', err);
-      setAdminPinError('Failed to update user document in database.');
+      setAdminPinInput('');
+      setAdminPinError(err instanceof Error ? err.message : 'Authorization failed.');
+    } finally {
+      setConfirmingAdminAction(false);
     }
+  };
+
+  const handleAssignIssue = (issueId: string) => {
+    const assignedAuthorityUid = assigneeByIssue[issueId];
+    if (!assignedAuthorityUid) return;
+    requestAdminAction('Assign complaint', usersList.find(u => u.uid === assignedAuthorityUid)?.email || 'Selected authority', async token => {
+      setAssigningIssue(issueId);
+      setActionBanner(null);
+      try {
+        const response = await fetch('/api/complaints/transition', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ complaintId: issueId, targetStatus: 'Assigned', assignedAuthorityUid }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.error || 'Assignment failed.');
+        setActionBanner({ type: 'success', message: 'Complaint assigned to field authority.' });
+        await Promise.all([fetchIssues(), fetchAuditLogs()]);
+      } finally {
+        setAssigningIssue(null);
+      }
+    });
   };
 
   const handleSignOut = async () => {
@@ -1011,7 +977,7 @@ export default function AdminDashboard() {
                     <span>Real-Time Security Audit Logs</span>
                   </h2>
                   <p className="text-xs text-[#475569] mt-0.5">
-                    Immutable ledger of authentication events, role checks, and 2FA passkey verifications.
+                    Immutable ledger of authentication events, role checks, and password re-authentications.
                   </p>
                 </div>
 
@@ -1170,7 +1136,7 @@ export default function AdminDashboard() {
                     <span>Registered System Users &amp; Role Governance</span>
                   </h2>
                   <p className="text-xs text-[#475569] mt-0.5">
-                    Assign Citizen, Authority, or Admin permissions. Changes require Admin 2FA passkey verification.
+                    Assign Citizen, Authority, or Admin permissions. Changes require Admin password re-authentication.
                   </p>
                 </div>
 
@@ -1310,7 +1276,7 @@ export default function AdminDashboard() {
                   <span>Platform Security &amp; Access Policies</span>
                 </h2>
                 <p className="text-xs text-[#475569] mt-0.5">
-                  Active enforcement rules governing role boundaries, 2FA passkeys, and audit persistence.
+                  Active enforcement rules governing role boundaries, recent authentication, and audit persistence.
                 </p>
               </div>
 
@@ -1321,7 +1287,7 @@ export default function AdminDashboard() {
                     <StatusDot status="Enforced" />
                   </div>
                   <p className="text-[#475569] leading-relaxed">
-                    Attempts by Citizens to enter Authority or Admin portals are intercepted at route load and written to the audit log.
+                    Portal access requires an authoritative account role; server and database rules enforce access independently.
                   </p>
                 </div>
 
@@ -1337,11 +1303,11 @@ export default function AdminDashboard() {
 
                 <div className="p-4 bg-[#F4F8FD] border border-[#DCE7F5] border-t-2 border-t-[#F59E0B] rounded-xl space-y-2">
                   <div className="flex items-center justify-between font-semibold text-[#13345D]">
-                    <span>3. Municipal 2FA Security Passkeys</span>
+                    <span>3. Municipal Account Re-authentication</span>
                     <StatusDot status="Enforced" />
                   </div>
                   <p className="text-[#475569] leading-relaxed">
-                    High-impact status updates and role privilege grants require a verified 6-digit passkey PIN.
+                    Sensitive administrative actions require a recently re-authenticated account.
                   </p>
                 </div>
 
@@ -1351,7 +1317,7 @@ export default function AdminDashboard() {
                     <StatusDot status="Active" />
                   </div>
                   <p className="text-[#475569] leading-relaxed">
-                    All sign-ins, permission changes, and PIN verification attempts are persisted to the auditLogs collection.
+                    Server-authorized lifecycle and permission changes are persisted to the auditLogs collection.
                   </p>
                 </div>
               </div>
@@ -1486,6 +1452,24 @@ export default function AdminDashboard() {
 
                                 <td className="py-3 text-right whitespace-nowrap">
                                   <div className="inline-flex items-center gap-2">
+                                    {['Submitted', 'Assigned'].includes(issue.status) && (
+                                      <>
+                                        <select
+                                          aria-label={`Assign authority for ${issue.ticketId}`}
+                                          value={assigneeByIssue[issue.id] || issue.assignedAuthorityUid || ''}
+                                          onChange={(e) => setAssigneeByIssue(prev => ({ ...prev, [issue.id]: e.target.value }))}
+                                          className="max-w-40 px-2 py-1.5 border border-[#CBD5E1] bg-white rounded-lg text-xs text-[#13345D]"
+                                        >
+                                          <option value="">Select authority</option>
+                                          {usersList.filter(u => u.role === 'authority').map(u => (
+                                            <option key={u.uid} value={u.uid}>{u.email}</option>
+                                          ))}
+                                        </select>
+                                        <button type="button" disabled={!assigneeByIssue[issue.id] || assigningIssue === issue.id}
+                                          onClick={() => handleAssignIssue(issue.id)}
+                                          className="px-3 py-1.5 bg-white border border-[#CBD5E1] rounded-lg text-xs font-semibold text-[#13345D] disabled:opacity-50">Assign</button>
+                                      </>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => handleToggleAdminFlag(issue.id, !!issue.adminFlagged)}
@@ -1496,11 +1480,12 @@ export default function AdminDashboard() {
                                     </button>
                                     <button
                                       type="button"
+                                      disabled={!['Resolved','Closed'].includes(issue.status)}
                                       onClick={() => handleDeleteIssue(issue.id, issue.ticketId)}
                                       className="px-3 py-1.5 bg-white hover:bg-[#FEF2F2] border border-[#FCA5A5] rounded-lg text-xs font-semibold text-[#DC2626] transition-colors inline-flex items-center gap-1.5"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
-                                      <span>Delete</span>
+                                      <span>Archive</span>
                                     </button>
                                   </div>
                                 </td>
@@ -1877,7 +1862,7 @@ export default function AdminDashboard() {
       )}
 
       {/* ADMIN 2FA PIN CONFIRMATION MODAL */}
-      {showAdminPinModal && pendingUserUpdate && (
+      {showAdminPinModal && (pendingUserUpdate || pendingAdminAction) && (
         <div className="fixed inset-0 z-50 bg-[#0B2A52]/55 backdrop-blur-xs flex items-center justify-center p-4">
           <motion.div
             initial={{ opacity: 0, scale: 0.98 }}
@@ -1886,7 +1871,7 @@ export default function AdminDashboard() {
             className="bg-white border border-[#DCE7F5] w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-5 relative"
           >
             <button
-              onClick={() => setShowAdminPinModal(false)}
+              onClick={() => { if (!confirmingAdminAction) { setShowAdminPinModal(false); setAdminPinInput(''); } }}
               className="absolute top-4 right-4 text-[#64748B] hover:text-[#13345D] p-1.5 rounded-lg hover:bg-[#F4F8FD]"
             >
               <X className="w-4 h-4" />
@@ -1897,27 +1882,32 @@ export default function AdminDashboard() {
                 <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <span className="text-[11px] font-bold text-[#15427B] uppercase tracking-wider block">System Governance 2FA</span>
+                <span className="text-[11px] font-bold text-[#15427B] uppercase tracking-wider block">System Governance Re-authentication</span>
                 <h3 className="text-base font-bold text-[#13345D]">Municipal Security Verification</h3>
               </div>
             </div>
 
             <div className="bg-[#F4F8FD] p-3.5 rounded-xl border border-[#DCE7F5] text-xs space-y-1">
-              <p className="font-semibold text-[#13345D]">Target Account</p>
-              <p className="text-[#15427B] font-mono font-semibold">{pendingUserUpdate.targetEmail}</p>
-              <p className="text-[#475569]">
-                New access level:{' '}
-                <span className="text-[#13345D] uppercase font-bold">{pendingUserUpdate.newRole}</span>
-              </p>
+              {pendingUserUpdate ? (
+                <>
+                  <p className="font-semibold text-[#13345D]">Target Account</p>
+                  <p className="text-[#15427B] font-mono font-semibold">{pendingUserUpdate.targetEmail}</p>
+                  <p className="text-[#475569]">New access level: <span className="text-[#13345D] uppercase font-bold">{pendingUserUpdate.newRole}</span></p>
+                </>
+              ) : (
+                <>
+                  <p className="font-semibold text-[#13345D]">{pendingAdminAction?.title}</p>
+                  <p className="text-[#15427B] font-semibold">{pendingAdminAction?.detail}</p>
+                </>
+              )}
             </div>
 
             <form onSubmit={handleConfirmRoleChange} className="space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <label className="font-semibold text-[#13345D]">Enter your six-digit municipal security PIN</label>
-                  <span className="text-[11px] font-mono text-[#64748B]">PIN: {DEFAULT_PIN_ADMIN}</span>
+                  <label className="font-semibold text-[#13345D]">Confirm your account password</label>
                 </div>
-                <PinBoxInput value={adminPinInput} onChange={setAdminPinInput} autoFocus idPrefix="admin-pin" />
+                <input id="admin-pin" type="password" autoComplete="current-password" required value={adminPinInput} onChange={(e) => setAdminPinInput(e.target.value)} className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#13345D] focus:border-[#15427B] outline-none" />
               </div>
 
               {adminPinError && (
@@ -1930,13 +1920,14 @@ export default function AdminDashboard() {
               <div className="flex items-center gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowAdminPinModal(false)}
+                  onClick={() => { if (!confirmingAdminAction) { setShowAdminPinModal(false); setAdminPinInput(''); } }}
                   className="flex-1 py-2.5 bg-white hover:bg-[#F4F8FD] text-[#13345D] border border-[#CBD5E1] text-xs font-semibold rounded-lg transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
+                  disabled={confirmingAdminAction}
                   className="flex-1 py-2.5 bg-[#15427B] hover:bg-[#0F2F5A] text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors"
                 >
                   <ShieldCheck className="w-4 h-4" />
@@ -2046,11 +2037,21 @@ export default function AdminDashboard() {
               <p className="text-[#475569]">{reviewingQueueItem.rejectionReason}</p>
             </div>
 
+            {reviewingQueueItem.reviewStatus === 'Pending Review' && (
+              <div>
+                {reviewVideoUrl ? (
+                  <video src={reviewVideoUrl} controls preload="metadata" className="w-full max-h-64 rounded-lg border border-[#E2E8F0] bg-[#0B2A52]" />
+                ) : (
+                  <p className="text-xs text-[#64748B]">{reviewEvidenceError || (reviewingQueueItem.videoStoragePath ? 'Loading authorized video…' : 'No stored video was submitted. Return for rework unless sufficient independent evidence exists.')}</p>
+                )}
+              </div>
+            )}
+
             {reviewingQueueItem.sampleKeyframes && reviewingQueueItem.sampleKeyframes.length > 0 && (
               <div>
                 <p className="text-xs font-semibold text-[#13345D] mb-2">Submitted Video Keyframes</p>
                 <div className="grid grid-cols-3 gap-2">
-                  {reviewingQueueItem.sampleKeyframes.map((kf, idx) => (
+                  {reviewingQueueItem.sampleKeyframes.filter(kf => /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(kf)).map((kf, idx) => (
                     <img
                       key={idx}
                       src={kf}
@@ -2092,6 +2093,8 @@ export default function AdminDashboard() {
                 <label className="text-xs font-semibold text-[#13345D] block mb-1">Admin Audit Notes</label>
                 <textarea
                   rows={2}
+                  required
+                  maxLength={1500}
                   value={reviewNotes}
                   onChange={(e) => setReviewNotes(e.target.value)}
                   placeholder="Document inspection findings and justification..."
@@ -2101,10 +2104,9 @@ export default function AdminDashboard() {
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs">
-                  <label className="font-semibold text-[#13345D]">Executive Admin 2FA PIN</label>
-                  <span className="text-[11px] font-mono text-[#64748B]">PIN: {DEFAULT_PIN_ADMIN}</span>
+                  <label className="font-semibold text-[#13345D]">Confirm your admin password</label>
                 </div>
-                <PinBoxInput value={reviewPin} onChange={setReviewPin} idPrefix="manual-review-pin" />
+                <input id="manual-review-pin" type="password" autoComplete="current-password" required value={reviewPin} onChange={(e) => setReviewPin(e.target.value)} className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#13345D] focus:border-[#15427B] outline-none" />
               </div>
 
               {reviewError && (
@@ -2123,7 +2125,7 @@ export default function AdminDashboard() {
                 </button>
                 <button
                   type="submit"
-                  disabled={submittingReview}
+                  disabled={submittingReview || reviewingQueueItem.reviewStatus !== 'Pending Review'}
                   className="flex-1 py-2.5 bg-[#15427B] hover:bg-[#0F2F5A] text-white rounded-lg text-xs font-semibold disabled:opacity-50"
                 >
                   {submittingReview ? 'Submitting Decision...' : 'Commit Admin Decision'}
@@ -2185,10 +2187,10 @@ export default function AdminDashboard() {
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={12}
                   value={provPassword}
                   onChange={(e) => setProvPassword(e.target.value)}
-                  placeholder="Minimum 6 characters"
+                  placeholder="Minimum 12 characters"
                   className="w-full border border-[#CBD5E1] rounded-lg px-3 py-2 text-[#13345D] outline-none focus:border-[#15427B]"
                 />
               </div>
@@ -2209,10 +2211,9 @@ export default function AdminDashboard() {
               </div>
               <div className="space-y-1.5 pt-1">
                 <div className="flex items-center justify-between">
-                  <label className="font-semibold text-[#13345D]">Admin 2FA PIN</label>
-                  <span className="text-[11px] font-mono text-[#64748B]">PIN: {DEFAULT_PIN_ADMIN}</span>
+                  <label className="font-semibold text-[#13345D]">Confirm your admin password</label>
                 </div>
-                <PinBoxInput value={provPin} onChange={setProvPin} idPrefix="prov-auth-pin" />
+                <input id="prov-auth-pin" type="password" autoComplete="current-password" required value={provPin} onChange={(e) => setProvPin(e.target.value)} className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#13345D] focus:border-[#15427B] outline-none" />
               </div>
 
               {provError && (
@@ -2246,12 +2247,16 @@ export default function AdminDashboard() {
       {adminDeleteModal && (
         <div className="fixed inset-0 z-50 bg-[#0B2A52]/55 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white border border-[#DCE7F5] rounded-2xl p-6 max-w-md w-full shadow-2xl space-y-4">
-            <h3 className="text-lg font-bold text-[#13345D]">Delete This Civic Record?</h3>
+            <h3 className="text-lg font-bold text-[#13345D]">Archive This Civic Record?</h3>
             <p className="text-sm text-[#475569] leading-relaxed">
               Record <span className="font-mono font-semibold text-[#13345D]">{adminDeleteModal.ticketId}</span> and
-              its report history will be permanently removed. This cannot be undone.
+              its report will be hidden from operational queues while retaining the record and evidence.
             </p>
 
+            <label className="block text-xs font-semibold text-[#13345D]">
+              Confirm your account password
+              <input type="password" autoComplete="current-password" value={archivePassword} onChange={(e) => setArchivePassword(e.target.value)} className="mt-1 w-full border border-[#CBD5E1] rounded-lg px-3 py-2" />
+            </label>
             <div className="flex items-center gap-6 pt-2">
               <button
                 type="button"
@@ -2267,7 +2272,7 @@ export default function AdminDashboard() {
                 disabled={deletingIssue}
                 className="text-sm font-semibold text-[#DC2626] hover:text-[#B91C1C] transition-colors disabled:opacity-50"
               >
-                {deletingIssue ? 'Deleting...' : 'Confirm Delete'}
+                {deletingIssue ? 'Archiving...' : 'Confirm Archive'}
               </button>
             </div>
           </div>
