@@ -35,44 +35,42 @@ export function getDuplicateConfig(overrides?: Partial<DuplicateConfig>): Duplic
   const radiusMeters = Number(process.env.DUPLICATE_RADIUS_METERS || 20);
   const recencyHours = Number(process.env.DUPLICATE_RECENCY_HOURS || 168); // 7 days default
   const threshold = Number(process.env.DUPLICATE_THRESHOLD || 0.72);
+  const bounded = (value: number, fallback: number, min: number, max: number) =>
+    Number.isFinite(value) && value >= min && value <= max ? value : fallback;
+  const defaultWeights = { geospatial: 0.35, image: 0.3, textual: 0.25, temporal: 0.1 };
+  const weights = overrides?.weights;
+  const validWeights = weights && Object.keys(defaultWeights).every((key) => {
+    const value = weights[key as keyof typeof weights];
+    return Number.isFinite(value) && value >= 0 && value <= 1;
+  }) && Math.abs(Object.values(weights).reduce((a, b) => a + b, 0) - 1) < 1e-8 &&
+    weights.geospatial + weights.textual + weights.temporal > 0;
   return {
-    radiusMeters: overrides?.radiusMeters ?? (Number.isFinite(radiusMeters) ? radiusMeters : 20),
-    recencyHours: overrides?.recencyHours ?? (Number.isFinite(recencyHours) ? recencyHours : 168),
-    threshold: overrides?.threshold ?? (Number.isFinite(threshold) ? threshold : 0.72),
-    weights: overrides?.weights ?? {
-      geospatial: 0.35,
-      image: 0.3,
-      textual: 0.25,
-      temporal: 0.1,
-    },
+    radiusMeters: bounded(overrides?.radiusMeters ?? radiusMeters, 20, 1, 100),
+    recencyHours: bounded(overrides?.recencyHours ?? recencyHours, 168, 1, 720),
+    threshold: bounded(overrides?.threshold ?? threshold, 0.72, 0.01, 1),
+    weights: validWeights ? weights! : defaultWeights,
   };
 }
 
 /**
  * Haversine spherical distance in meters.
  */
+export function isValidCoordinate(value: unknown, maximum: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= maximum;
+}
+
+export function isValidImageHash(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{16}$/i.test(value);
+}
+
 export function calculateHaversineMeters(
   lat1?: number | null,
   lon1?: number | null,
   lat2?: number | null,
   lon2?: number | null
 ): number {
-  if (
-    lat1 === null ||
-    lat1 === undefined ||
-    lon1 === null ||
-    lon1 === undefined ||
-    lat2 === null ||
-    lat2 === undefined ||
-    lon2 === null ||
-    lon2 === undefined ||
-    Number.isNaN(Number(lat1)) ||
-    Number.isNaN(Number(lon1)) ||
-    Number.isNaN(Number(lat2)) ||
-    Number.isNaN(Number(lon2))
-  ) {
-    return Infinity;
-  }
+  if (!isValidCoordinate(lat1, 90) || !isValidCoordinate(lon1, 180) ||
+      !isValidCoordinate(lat2, 90) || !isValidCoordinate(lon2, 180)) return Infinity;
   const R = 6371000;
   const radLat1 = (Number(lat1) * Math.PI) / 180;
   const radLat2 = (Number(lat2) * Math.PI) / 180;
@@ -81,15 +79,16 @@ export function calculateHaversineMeters(
   const a =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos(radLat1) * Math.cos(radLat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c);
+  const boundedA = Math.max(0, Math.min(1, a));
+  const c = 2 * Math.atan2(Math.sqrt(boundedA), Math.sqrt(1 - boundedA));
+  return R * c;
 }
 
 /**
  * Geospatial normalized similarity score [0, 1] inside radiusMeters.
  */
 export function computeGeospatialScore(distanceMeters: number, radiusMeters: number): number {
-  if (!Number.isFinite(distanceMeters) || distanceMeters > radiusMeters) return 0;
+  if (!Number.isFinite(distanceMeters) || distanceMeters < 0 || !Number.isFinite(radiusMeters) || radiusMeters <= 0 || distanceMeters > radiusMeters) return 0;
   // Linear-smooth decay from 1.0 at 0m to 0.70 at boundary radiusMeters
   return Number((1 - 0.3 * (distanceMeters / Math.max(radiusMeters, 1))).toFixed(4));
 }
@@ -102,8 +101,8 @@ export function computeTemporalScore(
   nowMs: number,
   recencyHours: number
 ): number {
-  if (!createdAtMs || !Number.isFinite(createdAtMs)) return 0.5;
-  const diffHours = Math.abs(nowMs - createdAtMs) / (1000 * 60 * 60);
+  if (createdAtMs == null || !Number.isFinite(createdAtMs) || !Number.isFinite(nowMs) || createdAtMs > nowMs || !Number.isFinite(recencyHours) || recencyHours <= 0) return 0;
+  const diffHours = (nowMs - createdAtMs) / (1000 * 60 * 60);
   if (diffHours > recencyHours) return 0;
   return Number(Math.max(0, 1 - diffHours / Math.max(recencyHours, 1)).toFixed(4));
 }
@@ -112,28 +111,31 @@ export function computeTemporalScore(
  * 2D Type-II DCT on a 32x32 grayscale matrix, returning top-left 8x8 AC/low-frequency values
  * converted into a 64-bit hexadecimal perceptual hash (pHash).
  */
+/** Bounded standard base64 JPEG/PNG/WebP image bytes. Never dereference URLs. */
+export function decodeImageBytes(input: string | Buffer): Buffer | null {
+  const max = 4 * 1024 * 1024;
+  let buffer: Buffer;
+  if (Buffer.isBuffer(input)) buffer = input;
+  else if (typeof input === 'string' && input.length <= Math.ceil(max * 4 / 3) + 64) {
+    const encoded = input.replace(/^data:image\/(?:jpeg|png|webp);base64,/i, '');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 === 1) return null;
+    buffer = Buffer.from(encoded, 'base64');
+  } else return null;
+  if (buffer.length < 16 || buffer.length > max) return null;
+  const jpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const png = buffer.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+  const webp = buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP';
+  return jpeg || png || webp ? buffer : null;
+}
+
 export async function computePerceptualHash(imageInput: string | Buffer): Promise<string | null> {
   try {
-    let buffer: Buffer;
-    if (Buffer.isBuffer(imageInput)) {
-      buffer = imageInput;
-    } else if (typeof imageInput === 'string' && imageInput.trim().length > 0) {
-      if (imageInput.startsWith('http://') || imageInput.startsWith('https://')) {
-        const res = await fetch(imageInput);
-        if (!res.ok) return null;
-        buffer = Buffer.from(await res.arrayBuffer());
-      } else {
-        const clean = imageInput.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
-        buffer = Buffer.from(clean, 'base64');
-      }
-    } else {
-      return null;
-    }
-
-    if (!buffer || buffer.length < 16) return null;
+    const buffer = decodeImageBytes(imageInput);
+    if (!buffer) return null;
 
     const N = 32;
-    const { data } = await sharp(buffer)
+    const { data } = await sharp(buffer, { limitInputPixels: 12_000_000, failOn: 'error' })
+      .removeAlpha()
       .grayscale()
       .resize(N, N, { fit: 'fill' })
       .raw()
@@ -185,7 +187,7 @@ export async function computePerceptualHash(imageInput: string | Buffer): Promis
 }
 
 export function computeHammingSimilarity(hashA: string | null, hashB: string | null): number {
-  if (!hashA || !hashB || hashA.length !== hashB.length) return 0;
+  if (!isValidImageHash(hashA) || !isValidImageHash(hashB)) return 0;
   let differingBits = 0;
   const totalBits = hashA.length * 4;
   for (let i = 0; i < hashA.length; i++) {
@@ -204,8 +206,9 @@ const STOPWORDS = new Set([
 
 export function tokenizeText(text: string): string[] {
   return (text || '')
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w));
 }
@@ -301,12 +304,17 @@ export interface NewComplaintInput {
   nowMs?: number;
 }
 
-function parseTimestampMs(raw: any): number | null {
-  if (!raw) return null;
-  if (typeof raw === 'number') return raw;
-  if (raw?.seconds) return raw.seconds * 1000;
-  const parsed = new Date(raw).getTime();
-  return Number.isNaN(parsed) ? null : parsed;
+export function parseTimestampMs(raw: unknown): number | null {
+  let parsed: number;
+  if (typeof raw === 'number') parsed = raw;
+  else if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(raw)) parsed = Date.parse(raw);
+  else if (raw && typeof raw === 'object' && 'seconds' in raw && typeof raw.seconds === 'number') {
+    const nanos = 'nanoseconds' in raw ? raw.nanoseconds : 0;
+    if (!Number.isInteger(raw.seconds) || typeof nanos !== 'number' || !Number.isInteger(nanos) || nanos < 0 || nanos >= 1e9) return null;
+    parsed = raw.seconds * 1000 + nanos / 1e6;
+  } else if (raw instanceof Date) parsed = raw.getTime();
+  else return null;
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 export async function evaluateDuplicates(
@@ -325,24 +333,26 @@ export async function evaluateDuplicates(
   const newText = `${newIssue.title || ''} ${newIssue.issueType || ''} ${newIssue.category || ''} ${newIssue.description || ''}`;
 
   const newImageHash =
-    newIssue.imageHash ||
-    (newIssue.imageBase64 ? await computePerceptualHash(newIssue.imageBase64) : null);
+    newIssue.imageBase64 ? await computePerceptualHash(newIssue.imageBase64) :
+    (isValidImageHash(newIssue.imageHash) ? newIssue.imageHash : null);
 
   // Filter strictly OPEN complaints (not Resolved/Closed/Duplicate) within 20m Haversine radius
   const openInRadius = candidateIssues.filter((item) => {
     const st = (item.status || '').trim();
-    if (st === 'Resolved' || st === 'Closed' || item.isDuplicate) return false;
+    if (!['Submitted', 'Assigned', 'Acknowledged', 'In Progress', 'Under Verification', 'Rejected'].includes(st) || item.isDuplicate) return false;
+    const createdMs = parseTimestampMs(item.createdAt);
+    if (createdMs == null || createdMs > nowMs || nowMs - createdMs > cfg.recencyHours * 3600000) return false;
     const lat = item.location?.latitude ?? item.latitude;
     const lon = item.location?.longitude ?? item.longitude;
     const dist = calculateHaversineMeters(newIssue.latitude, newIssue.longitude, lat, lon);
     return dist <= cfg.radiusMeters;
   });
 
-  const extraCorpus = candidateIssues
+  const extraCorpus = openInRadius
     .map((c) => `${c.title || ''} ${c.category || ''} ${c.description || ''}`)
     .filter((s) => s.trim().length > 0);
 
-  const matches: DuplicateCandidateMatch[] = [];
+  const scored: Array<{ match: DuplicateCandidateMatch; composite: number }> = [];
 
   for (const cand of openInRadius) {
     const lat = cand.location?.latitude ?? cand.latitude;
@@ -357,7 +367,7 @@ export async function evaluateDuplicates(
     const textSim = computeTfIdfCosineSimilarity(newText, candText, extraCorpus);
 
     let imgSim = 0;
-    const candHash = cand.imageHash || (cand.imageUrl ? await computePerceptualHash(cand.imageUrl) : null);
+    const candHash = isValidImageHash(cand.imageHash) ? cand.imageHash : (cand.imageUrl?.startsWith('data:image/') ? await computePerceptualHash(cand.imageUrl) : null);
     if (newImageHash && candHash) {
       imgSim = computeHammingSimilarity(newImageHash, candHash);
     }
@@ -384,7 +394,7 @@ export async function evaluateDuplicates(
     const textPct = Math.round(textSim * 100);
     const tempPct = Math.round(tempScore * 100);
 
-    matches.push({
+    scored.push({ composite, match: {
       candidateId: cand.id,
       ticketId: cand.ticketId || cand.id,
       title: cand.title || cand.issueType || 'Civic Issue',
@@ -392,28 +402,29 @@ export async function evaluateDuplicates(
       description: cand.description || '',
       imageUrl: cand.imageUrl || '',
       status: cand.status || 'Submitted',
-      distanceMeters: dist,
+      distanceMeters: Math.round(dist * 100) / 100,
       locationScore: geoPct,
       imageScore: imgPct,
       temporalScore: tempPct,
       textualScore: textPct,
       overallScore: overallPct,
-      reason: `Within ${dist}m (≤${cfg.radiusMeters}m), pHash visual similarity ${imgPct}%, TF-IDF text similarity ${textPct}%, temporal score ${tempPct}%.`,
+      reason: `Within ${dist.toFixed(2)}m (≤${cfg.radiusMeters}m), pHash visual similarity ${imgPct}%, TF-IDF text similarity ${textPct}%, temporal score ${tempPct}%.`,
       supportersCount: cand.supportersCount || cand.upvotes || 1,
       createdAt: cand.createdAt,
-    });
+    } });
   }
 
-  matches.sort((a, b) => b.overallScore - a.overallScore);
+  scored.sort((a, b) => b.composite - a.composite);
+  const matches = scored.map(({ match }) => match);
   const thresholdPct = Math.round(cfg.threshold * 100);
-  const top = matches[0] || null;
-  const duplicateFound = Boolean(top && top.overallScore >= thresholdPct);
+  const top = scored[0];
+  const duplicateFound = Boolean(top && top.composite >= cfg.threshold);
 
   return {
     duplicateFound,
     threshold: thresholdPct,
     newImageHash,
-    topMatch: duplicateFound ? top : null,
+    topMatch: duplicateFound ? top.match : null,
     allMatches: matches,
   };
 }

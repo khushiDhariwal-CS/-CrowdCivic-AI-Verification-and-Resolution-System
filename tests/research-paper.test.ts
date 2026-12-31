@@ -39,14 +39,16 @@ async function createSampleJpegBase64(seed = 1): Promise<string> {
   return `data:image/jpeg;base64,${jpg.toString('base64')}`;
 }
 
-const SAMPLE_FRAME = 'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQ==';
-const SAMPLE_FRAMES = [SAMPLE_FRAME, SAMPLE_FRAME, SAMPLE_FRAME, SAMPLE_FRAME];
+let SAMPLE_FRAMES: string[];
+let SAMPLE_ORIGINAL: string;
 const BASE_LAT = 28.6139;
 const BASE_LON = 77.209;
 
 describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    SAMPLE_FRAMES = await Promise.all([1, 2, 3, 4].map(createSampleJpegBase64));
+    SAMPLE_ORIGINAL = await createSampleJpegBase64(9);
   });
 
   // TEST 1: GPS <= 20m (Gate 1 PASS)
@@ -78,6 +80,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: new Date().toISOString(),
       serverTimestampIso: new Date().toISOString(),
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: gate3Spy,
     });
 
@@ -123,6 +128,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: staleCaptureIso,
       serverTimestampIso: serverIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: gate3Spy,
     });
 
@@ -150,6 +158,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: null,
       serverTimestampIso: '2026-11-18T12:00:00.000Z',
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: gate3Spy,
     });
 
@@ -173,6 +184,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: nowIso,
       serverTimestampIso: nowIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: async () =>
         JSON.stringify({
           defect_visible: false,
@@ -204,6 +218,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: nowIso,
       serverTimestampIso: nowIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: async () =>
         JSON.stringify({
           defect_visible: true,
@@ -234,6 +251,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: nowIso,
       serverTimestampIso: nowIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: async () =>
         JSON.stringify({
           defect_visible: false,
@@ -264,6 +284,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: nowIso,
       serverTimestampIso: nowIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: async () =>
         JSON.stringify({
           defect_visible: false,
@@ -297,6 +320,9 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       videoTimestamp: nowIso,
       serverTimestampIso: nowIso,
       keyframesBase64: SAMPLE_FRAMES,
+      originalImageBase64: SAMPLE_ORIGINAL,
+      framesDerivedFromVideo: true,
+      videoDurationSeconds: 30,
       gate3Caller: async () => '{"defect_visible": "maybe"}',
     });
 
@@ -429,9 +455,8 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
     expect(viaRvePass.allowed).toBe(true);
   });
 
-  // TEST 15: Storage upload failure handling (graceful structured error)
-  it('15. Storage upload failure returns structured { ok: false, error } without throwing unhandled exception', async () => {
-    storageMocks.uploadBytes.mockRejectedValueOnce(new Error('storage/unauthorized: Bucket rules denied'));
+  // TEST 15: Direct client storage writes are no longer authorized.
+  it('15. Direct client uploads fail closed without invoking storage SDK', async () => {
     const { uploadResolutionVideoToStorage, uploadComplaintImageToStorage } = await import('../lib/storage');
 
     const imgDataUrl = await createSampleJpegBase64(3);
@@ -440,15 +465,15 @@ describe('CrowdCivic AI — Research Paper Architecture Test Suite', () => {
       imageDataUrl: imgDataUrl,
     });
     expect(imgResult.ok).toBe(false);
-    expect(imgResult.error).toContain('Bucket rules denied');
-
-    storageMocks.uploadBytes.mockRejectedValueOnce(new Error('network timeout'));
+    expect(imgResult.error).toContain('Direct client uploads are disabled');
     const vidResult = await uploadResolutionVideoToStorage({
       complaintId: 'cmp_err_1',
       videoBlob: new Blob(['fake-video'], { type: 'video/webm' }),
       authorityUid: 'auth_1',
     });
     expect(vidResult.ok).toBe(false);
-    expect(vidResult.error).toContain('network timeout');
+    expect(vidResult.error).toContain('Direct client uploads are disabled');
+    expect(storageMocks.uploadBytes).not.toHaveBeenCalled();
+    expect(storageMocks.getDownloadURL).not.toHaveBeenCalled();
   });
 });

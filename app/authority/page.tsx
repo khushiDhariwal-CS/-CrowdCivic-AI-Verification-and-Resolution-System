@@ -3,7 +3,6 @@
 import { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  ALL_ISSUE_STATUSES,
   auth,
   buildFirestoreErrorInfo,
   db,
@@ -13,18 +12,11 @@ import { signOut, onAuthStateChanged, User as FirebaseUser } from 'firebase/auth
 import {
   collection,
   getDocs,
-  doc,
-  deleteDoc,
-  getDoc,
   query,
   where,
-  setDoc,
-  addDoc,
-  updateDoc,
 } from 'firebase/firestore';
-import { logSecurityEvent, DEFAULT_PIN_AUTHORITY } from '@/lib/audit';
+import { readPortalRole, reauthenticatePassword } from '@/lib/client-auth';
 import { LanguageSelector, useLanguage } from '@/lib/LanguageContext';
-import { PinBoxInput } from '@/components/PinBoxInput';
 import { StatusDot, SeverityDot } from '@/components/StatusIndicator';
 import { motion } from 'motion/react';
 import {
@@ -51,7 +43,7 @@ import {
   Bell,
   VideoOff,
 } from 'lucide-react';
-import { uploadResolutionVideoToStorage } from '@/lib/storage';
+import { hydrateIssueEvidence } from '@/lib/storage';
 import { fetchRoleNotifications, markNotificationRead } from '@/lib/notifications';
 import { NotificationRecord, RVEResult } from '@/lib/types/civic';
 
@@ -85,6 +77,9 @@ interface IssueReport {
   };
   imageUrl: string;
   aiAnalysis: AIAnalysis;
+  imageStoragePath?: string;
+  archivedAt?: string;
+  manualReviewQueue?: boolean;
   status:
     | 'Submitted'
     | 'Assigned'
@@ -205,6 +200,10 @@ export default function AuthorityDashboard() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cameraRequestIdRef = useRef(0);
+  const recordingStartPending = useRef(false);
+  const submittingVerificationRef = useRef(false);
+  const recordingAttemptRef = useRef<{attemptId: string | null; captureTimestamp: string; authorityLocation: {latitude: number; longitude: number; accuracy: number | null; address: string}} | null>(null);
+  const [startingRecording, setStartingRecording] = useState(false);
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraLoading, setCameraLoading] = useState(false);
@@ -212,12 +211,14 @@ export default function AuthorityDashboard() {
   const [authorityGps, setAuthorityGps] = useState<{
     latitude: number | null;
     longitude: number | null;
+    accuracy: number | null;
     address: string;
     loading: boolean;
     error: string | null;
   }>({
     latitude: null,
     longitude: null,
+    accuracy: null,
     address: '',
     loading: false,
     error: null,
@@ -230,7 +231,7 @@ export default function AuthorityDashboard() {
   const [showPinModal, setShowPinModal] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
-  const [pinPendingAction, setPinPendingAction] = useState<(() => Promise<void>) | null>(null);
+  const [pinPendingAction, setPinPendingAction] = useState<((token: string) => Promise<void>) | null>(null);
   const [pinActionTitle, setPinActionTitle] = useState('');
 
   // Recording timer (30 seconds requirement)
@@ -264,7 +265,7 @@ export default function AuthorityDashboard() {
   const [updatingFirestore, setUpdatingFirestore] = useState(false);
 
   // Helper to request PIN verification before high-level authority actions
-  const requireSecurityPin = (actionTitle: string, actionFn: () => Promise<void>) => {
+  const requireSecurityPin = (actionTitle: string, actionFn: (token: string) => Promise<void>) => {
     setPinActionTitle(actionTitle);
     setPinPendingAction(() => actionFn);
     setPinInput('');
@@ -276,40 +277,29 @@ export default function AuthorityDashboard() {
     e.preventDefault();
     setPinError('');
 
-    if (pinInput.trim() !== DEFAULT_PIN_AUTHORITY) {
-      await logSecurityEvent({
-        userId: user?.uid || 'authority_official',
-        email: user?.email || 'authority@crowdcivic.org',
-        role: 'authority',
-        action: 'SECURITY_PIN_FAILED',
-        portal: 'authority',
-        status: 'DENIED',
-        details: `Failed 2FA Security PIN attempt for action: "${pinActionTitle}"`,
-      });
-      setPinError('Invalid Municipal Passkey PIN. Please check your credentials.');
-      return;
-    }
-
-    await logSecurityEvent({
-      userId: user?.uid || 'authority_official',
-      email: user?.email || 'authority@crowdcivic.org',
-      role: 'authority',
-      action: 'SECURITY_PIN_VERIFIED',
-      portal: 'authority',
-      status: 'SUCCESS',
-      details: `2FA Municipal Security Passkey verified for action: "${pinActionTitle}"`,
-    });
-
-    setShowPinModal(false);
-    if (pinPendingAction) {
-      await pinPendingAction();
+    try {
+      const token = await reauthenticatePassword(pinInput);
+      setPinInput('');
+      setShowPinModal(false);
+      const action = pinPendingAction;
       setPinPendingAction(null);
+      if (action) await action(token);
+    } catch {
+      setPinInput('');
+      setPinError('Account re-authentication failed. Please verify your password.');
     }
   };
 
   // Check auth and authority role
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (activeUser) => {
+      setLoading(true);
+      setIssues([]);
+      setNotifications([]);
+      setSelectedIssue(null);
+      setTargetIssue(null);
+      setResolveModalOpen(false);
+      stopAuthorityCamera(true);
       if (!activeUser) {
         if (typeof window !== 'undefined') {
           localStorage.removeItem('user_role');
@@ -324,61 +314,15 @@ export default function AuthorityDashboard() {
       setUser(effUser);
 
       try {
-        let userRole: string | null = null;
-        if (effUser.uid) {
-          try {
-            const userDoc = await getDoc(doc(db, 'users', effUser.uid));
-            if (userDoc.exists()) {
-              userRole = userDoc.data().role;
-            }
-          } catch (docErr) {
-            console.warn('Notice: Firestore user document fetch offline, fallback to local session:', docErr);
-          }
-        }
-        if (!userRole && effUser.email) {
-          try {
-            const q = query(collection(db, 'users'), where('email', '==', effUser.email.toLowerCase()));
-            const snap = await getDocs(q);
-            if (!snap.empty) {
-              userRole = snap.docs[0].data().role;
-            }
-          } catch (queryErr) {
-            console.warn('Notice: Firestore user query offline:', queryErr);
-          }
-        }
-
-        if (!userRole) {
-          const cachedUid = typeof window !== 'undefined' ? localStorage.getItem('user_uid') : null;
-          const cachedRole =
-            typeof window !== 'undefined' && cachedUid === effUser.uid
-              ? localStorage.getItem('user_role')
-              : null;
-          userRole = cachedRole || 'citizen';
-          try {
-            const nowIso = new Date().toISOString();
-            await setDoc(
-              doc(db, 'users', effUser.uid),
-              {
-                uid: effUser.uid,
-                email: (effUser.email || 'user@example.com').toLowerCase(),
-                name: (effUser.displayName || (effUser.email || 'user').split('@')[0]).slice(0, 120),
-                role: userRole,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-              },
-              { merge: true }
-            );
-          } catch (setErr) {
-            console.warn('Notice: Firestore profile setDoc offline:', setErr);
-          }
-        }
-
+        const userRole = await readPortalRole(effUser);
+        if (auth.currentUser?.uid !== effUser.uid) return;
         if (userRole !== 'authority') {
-          router.push(userRole === 'admin' ? '/admin' : '/citizen');
+          router.replace(userRole === 'admin' ? '/admin' : '/citizen');
           return;
         }
-      } catch (e) {
-        console.warn('Authority role verification error:', e);
+      } catch {
+        router.replace('/');
+        return;
       }
 
       setLoading(false);
@@ -409,12 +353,16 @@ export default function AuthorityDashboard() {
     setLoadingIssues(true);
     setPortalError(null);
     try {
-      const q = query(collection(db, 'issues'), where('status', 'in', [...ALL_ISSUE_STATUSES]));
+      const uid = auth.currentUser?.uid;
+      if (!uid) throw new Error('Please sign in again.');
+      const q = query(collection(db, 'issues'), where('assignedAuthorityUid', '==', uid));
       const snapshot = await getDocs(q);
-      const list: IssueReport[] = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<IssueReport, 'id'>),
-      }));
+      const list: IssueReport[] = await Promise.all(
+        snapshot.docs.map(d => ({ id: d.id, ...(d.data() as Omit<IssueReport, 'id'>) }))
+          .filter(issue => !issue.archivedAt)
+          .map(issue => hydrateIssueEvidence(issue))
+      );
+      if (auth.currentUser?.uid !== uid) return;
 
       list.sort((a, b) => {
         const timeA = a.createdAt?.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt || 0).getTime();
@@ -442,6 +390,7 @@ export default function AuthorityDashboard() {
       setAuthorityGps({
         latitude: null,
         longitude: null,
+        accuracy: null,
         address: '',
         loading: false,
         error: 'Geolocation not supported by device. Live GPS is required to record verification video.',
@@ -480,6 +429,7 @@ export default function AuthorityDashboard() {
             setAuthorityGps({
               latitude: lat,
               longitude: lng,
+              accuracy: pos.coords.accuracy,
               address: formatted,
               loading: false,
               error: null,
@@ -493,6 +443,7 @@ export default function AuthorityDashboard() {
         setAuthorityGps({
           latitude: lat,
           longitude: lng,
+          accuracy: pos.coords.accuracy,
           address: `Authority On-Site Pin (${lat.toFixed(4)}°, ${lng.toFixed(4)}°)`,
           loading: false,
           error: null,
@@ -503,6 +454,7 @@ export default function AuthorityDashboard() {
         setAuthorityGps({
           latitude: null,
           longitude: null,
+          accuracy: null,
           address: '',
           loading: false,
           error:
@@ -565,6 +517,7 @@ export default function AuthorityDashboard() {
 
     setCameraLoading(false);
     if (cancelActiveRecording) {
+      recordingAttemptRef.current = null;
       setRecording(false);
     }
   };
@@ -666,6 +619,7 @@ export default function AuthorityDashboard() {
 
   // Open Resolution Camera Studio (camera stays OFF until user explicitly turns it on)
   const openResolutionStudio = (issue: IssueReport) => {
+    if (issue.status !== 'In Progress' || issue.manualReviewQueue) return;
     stopAuthorityCamera(true);
     if (recordedVideoBlobUrl) {
       URL.revokeObjectURL(recordedVideoBlobUrl);
@@ -701,7 +655,8 @@ export default function AuthorityDashboard() {
   };
 
   // Start 30-Second Video Recording (automatically turns camera OFF as soon as recording completes)
-  const start30SecRecording = () => {
+  const start30SecRecording = async () => {
+    if (recordingStartPending.current || recording || !targetIssue) return;
     const activeStream = mediaStreamRef.current || mediaStream;
     if (!activeStream) {
       setCameraError('Camera is currently off. Click "Turn On Camera" first to start recording.');
@@ -732,6 +687,57 @@ export default function AuthorityDashboard() {
       );
       return;
     }
+
+    // Freeze location at the beginning of this capture. The server ticket binds the
+    // current authorized assignment and recording attempt independently of preview frames.
+    recordingStartPending.current = true;
+    setStartingRecording(true);
+    const cameraGeneration = cameraRequestIdRef.current;
+    try {
+      if (!navigator.geolocation) throw new Error('Live GPS is required to record evidence.');
+      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          maximumAge: 0, enableHighAccuracy: true, timeout: 12000,
+        });
+      });
+      const { latitude, longitude, accuracy } = position.coords;
+      if (![latitude, longitude, accuracy].every(Number.isFinite) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || accuracy < 0) {
+        throw new Error('Unable to acquire valid live GPS coordinates. Retry GPS.');
+      }
+      if (cameraGeneration !== cameraRequestIdRef.current || !mediaStreamRef.current) return;
+      const authorityLocation = { latitude, longitude, accuracy, address: authorityGps.address };
+      setAuthorityGps(prev => ({ ...prev, latitude, longitude, accuracy, loading: false, error: null }));
+      const captureAttempt = { attemptId: null as string | null, captureTimestamp: new Date().toISOString(), authorityLocation };
+      const row = targetIssue.location;
+      if (row.latitude == null || row.longitude == null) throw new Error('Complaint GPS coordinates are missing.');
+      const deg = Math.PI / 180;
+      const a = Math.sin((row.latitude-latitude)*deg/2)**2 + Math.cos(latitude*deg)*Math.cos(row.latitude*deg)*Math.sin((row.longitude-longitude)*deg/2)**2;
+      const distance = 6371000 * 2 * Math.asin(Math.sqrt(Math.max(0, Math.min(1,a))));
+      if (distance > 20) throw new Error('Fresh GPS indicates you are outside the 20m geofence. Move closer and retry.');
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Please sign in again.');
+      const response = await fetch('/api/verify-resolution', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ issueId: targetIssue.id, authorityLocation }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.attemptId || !result.captureTimestamp) {
+        setAuditError(result.error || 'Unable to start an authorized recording. Retry when the server is available.');
+        return;
+      }
+      captureAttempt.attemptId = result.attemptId;
+      captureAttempt.captureTimestamp = result.captureTimestamp;
+      if (cameraGeneration !== cameraRequestIdRef.current || !auth.currentUser) return;
+      recordingAttemptRef.current = captureAttempt;
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : 'Unable to acquire fresh GPS or start recording. Please retry.');
+      return;
+    } finally {
+      setStartingRecording(false);
+      recordingStartPending.current = false;
+    }
+    if (cameraGeneration !== cameraRequestIdRef.current || !auth.currentUser) return;
 
     if (recordedVideoBlobUrl) {
       URL.revokeObjectURL(recordedVideoBlobUrl);
@@ -774,7 +780,7 @@ export default function AuthorityDashboard() {
     };
 
     recorder.onstop = () => {
-      const blob = new Blob(chunks, { type: 'video/webm' });
+      const blob = new Blob(chunks, { type: recorder.mimeType.split(';')[0] || 'video/webm' });
       const url = URL.createObjectURL(blob);
       setRecordedVideoBlob(blob);
       setRecordedVideoBlobUrl(url);
@@ -861,68 +867,47 @@ export default function AuthorityDashboard() {
 
   // Submit Video to 3-Gate Resolution Verification Engine (RVE) API
   const handleVerifyResolution = async () => {
-    if (!targetIssue) return;
-    if (recordedFrames.length === 0 && !recordedVideoBlob) {
+    if (!targetIssue || submittingVerificationRef.current) return;
+    if (!recordedVideoBlob || !recordingAttemptRef.current?.attemptId) {
       setAuditError('Please complete the 30-second live video recording first.');
       return;
     }
 
-    // Guarantee camera is off before submitting verification
+    // Retain attempt metadata before releasing every camera track.
+    submittingVerificationRef.current = true;
+    const captureAttempt = recordingAttemptRef.current;
     stopAuthorityCamera(true);
+    recordingAttemptRef.current = captureAttempt;
     setVerifyingWithAi(true);
     setVerifyingStage('Uploading video evidence...');
     setAuditError(null);
 
     try {
-      const captureTimestamp = new Date().toISOString();
-      let videoStorageUrl: string | null = null;
-      let videoStoragePath: string | null = null;
-
-      if (recordedVideoBlob && process.env.NEXT_PUBLIC_ENABLE_FIREBASE_STORAGE === 'true') {
-        const uploadRes = await uploadResolutionVideoToStorage({
-          complaintId: targetIssue.id,
-          videoBlob: recordedVideoBlob,
-          authorityUid: user?.uid || 'authority_official',
-        });
-        if (uploadRes.ok && uploadRes.url) {
-          videoStorageUrl = uploadRes.url;
-          videoStoragePath = uploadRes.storagePath || null;
-        }
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken || !user) throw new Error('Please sign in again.');
+      const metadata: {
+        issueId: string;
+        attemptId: string | null;
+        captureTimestamp: string;
+        videoStoragePath: string | null;
+        authorityLocation: { latitude: number | null; longitude: number | null; accuracy: number | null; address: string };
+      } = {
+        issueId: targetIssue.id,
+        attemptId: captureAttempt?.attemptId || null,
+        captureTimestamp: captureAttempt?.captureTimestamp || new Date().toISOString(),
+        videoStoragePath: null,
+        authorityLocation: captureAttempt?.authorityLocation || {
+          latitude: authorityGps.latitude,
+          longitude: authorityGps.longitude,
+          accuracy: authorityGps.accuracy,
+          address: authorityGps.address,
+        },
+      };
+      if (recordedVideoBlob.size > 4 * 1024 * 1024) {
+        setAuditError('The recording exceeds the 4 MiB upload limit. No video bytes will be sent; the attempt is being routed to manual review.');
       }
 
       setVerifyingStage('Running 3-Gate AI Verification (GPS, Timestamp, Gemini)...');
-
-      const metadata = {
-        issueId: targetIssue.id,
-        complaintId: targetIssue.id,
-        authorityUid: user?.uid || 'authority_official',
-        authorityEmail: user?.email || 'Authority Official',
-        captureTimestamp,
-        videoStorageUrl,
-        videoStoragePath,
-        videoFramesBase64: recordedFrames,
-        authorityLocation: {
-          latitude: authorityGps.latitude,
-          longitude: authorityGps.longitude,
-          address: authorityGps.address,
-          timestamp: captureTimestamp,
-        },
-        citizenLocation: {
-          latitude: targetIssue.location.latitude,
-          longitude: targetIssue.location.longitude,
-          address: targetIssue.location.address,
-        },
-        issueDetails: {
-          id: targetIssue.id,
-          ticketId: targetIssue.ticketId,
-          title: targetIssue.title,
-          category: targetIssue.category,
-          description: targetIssue.description,
-          imageUrl: targetIssue.imageUrl,
-        },
-      };
-
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 45000);
       let res: Response;
@@ -930,11 +915,11 @@ export default function AuthorityDashboard() {
       try {
         if (recordedVideoBlob && recordedVideoBlob.size <= 4 * 1024 * 1024) {
           const formData = new FormData();
-          formData.append('video', recordedVideoBlob, `resolution_${targetIssue.ticketId}.webm`);
+          formData.append('video', recordedVideoBlob, `resolution_${targetIssue.ticketId}.${recordedVideoBlob.type === 'video/mp4' ? 'mp4' : 'webm'}`);
           formData.append('metadata', JSON.stringify(metadata));
           res = await fetch('/api/verify-resolution', {
             method: 'POST',
-            headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+            headers: { Authorization: `Bearer ${idToken}` },
             body: formData,
             signal: controller.signal,
           });
@@ -943,7 +928,7 @@ export default function AuthorityDashboard() {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+              Authorization: `Bearer ${idToken}`,
             },
             body: JSON.stringify(metadata),
             signal: controller.signal,
@@ -956,38 +941,6 @@ export default function AuthorityDashboard() {
       const data = await res.json();
 
       if (res.ok && data.success && data.verification) {
-        // On Starter Tier projects where Admin SDK write lacks IAM permissions,
-        // persist RVE outcome and structured records using the authenticated Authority client SDK.
-        if (data.persistedVia === 'client_required' && data.persistencePayloads) {
-          setVerifyingStage('Saving verification audit records...');
-          const {
-            issueUpdatePayload,
-            verificationRecord,
-            auditEntry,
-            manualQueueItem,
-            notificationsToCreate,
-          } = data.persistencePayloads;
-
-          const writes: Promise<unknown>[] = [
-            updateDoc(doc(db, 'issues', targetIssue.id), issueUpdatePayload),
-            addDoc(collection(db, 'resolutionVerifications'), verificationRecord),
-            addDoc(collection(db, 'auditLogs'), auditEntry),
-          ];
-          if (manualQueueItem) {
-            writes.push(addDoc(collection(db, 'manualVerificationQueue'), manualQueueItem));
-          }
-          if (Array.isArray(notificationsToCreate)) {
-            for (const notif of notificationsToCreate) {
-              writes.push(addDoc(collection(db, 'notifications'), notif));
-            }
-          }
-          const results = await Promise.allSettled(writes);
-          const failed = results.filter((r) => r.status === 'rejected');
-          if (failed.length > 0) {
-            console.warn('Some RVE Firestore client writes failed:', failed);
-          }
-        }
-
         setAiAuditResult({
           ...data.verification,
           gates: data.rveResult?.gates,
@@ -1007,6 +960,7 @@ export default function AuthorityDashboard() {
         setAuditError('Network or server error during 3-Gate Resolution Verification.');
       }
     } finally {
+      submittingVerificationRef.current = false;
       setVerifyingWithAi(false);
       setVerifyingStage('');
     }
@@ -1014,24 +968,20 @@ export default function AuthorityDashboard() {
 
   // Acknowledge or update status via backend lifecycle transition API (cannot mark Resolved directly)
   const transitionIssueStatus = (issue: IssueReport, targetStatus: 'Acknowledged' | 'In Progress') => {
-    requireSecurityPin(`Transition Ticket #${issue.ticketId} status to "${targetStatus}"`, async () => {
+    requireSecurityPin(`Transition Ticket #${issue.ticketId} status to "${targetStatus}"`, async (idToken) => {
       setUpdatingFirestore(true);
       setPortalError(null);
       setPortalNotice(null);
       try {
-        const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
         const res = await fetch('/api/complaints/transition', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify({
             complaintId: issue.id,
             targetStatus,
-            actorUid: user?.uid || 'authority_official',
-            actorEmail: user?.email || 'authority@crowdcivic.org',
-            actorRole: 'authority',
           }),
         });
 
@@ -1056,40 +1006,34 @@ export default function AuthorityDashboard() {
   };
 
   // Delete AI Resolved issue from Firestore
-  const executeDeleteResolvedIssue = async () => {
-    if (!deleteConfirmIssue || deleteConfirmIssue.status !== 'Resolved') return;
-    setDeletingIssue(true);
-    setPortalError(null);
-    setPortalNotice(null);
-    try {
-      await deleteDoc(doc(db, 'issues', deleteConfirmIssue.id));
-      await logSecurityEvent({
-        userId: user?.uid || 'authority_official',
-        email: user?.email || 'authority@crowdcivic.org',
-        role: 'authority',
-        action: 'AUTHORITY_DELETE_RESOLVED_ISSUE',
-        portal: 'authority',
-        status: 'SUCCESS',
-        details: `Authority deleted AI Resolved ticket #${deleteConfirmIssue.ticketId} (${deleteConfirmIssue.title})`,
-      });
-
-      setIssues((prev) => prev.filter((item) => item.id !== deleteConfirmIssue.id));
-      if (selectedIssue?.id === deleteConfirmIssue.id) {
-        setInspectModalOpen(false);
-        setSelectedIssue(null);
+  const executeDeleteResolvedIssue = () => {
+    const issue = deleteConfirmIssue;
+    if (!issue || issue.status !== 'Resolved') return;
+    setDeleteConfirmIssue(null);
+    requireSecurityPin(`Archive resolved ticket #${issue.ticketId}`, async (token) => {
+      setDeletingIssue(true);
+      setPortalError(null);
+      setPortalNotice(null);
+      try {
+        const response = await fetch('/api/complaints/transition', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ action: 'delete', complaintId: issue.id, reason: 'Field authority archive of completed complaint' }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.error || 'Could not archive report.');
+        setIssues(prev => prev.filter(item => item.id !== issue.id));
+        if (selectedIssue?.id === issue.id) {
+          setInspectModalOpen(false);
+          setSelectedIssue(null);
+        }
+        setPortalNotice({ type: 'success', message: `Resolved report #${issue.ticketId} was archived.` });
+      } catch (error) {
+        setPortalError(error instanceof Error ? error.message : 'Could not archive report.');
+      } finally {
+        setDeletingIssue(false);
       }
-      setPortalNotice({
-        type: 'success',
-        message: `AI Resolved report #${deleteConfirmIssue.ticketId} was permanently deleted.`,
-      });
-      setDeleteConfirmIssue(null);
-    } catch (err: any) {
-      const errInfo = buildFirestoreErrorInfo(err, OperationType.DELETE, `issues/${deleteConfirmIssue.id}`);
-      console.error('Firestore Error: ', JSON.stringify(errInfo));
-      setPortalError(`Could not delete resolved report: ${err?.message || 'Please try again.'}`);
-    } finally {
-      setDeletingIssue(false);
-    }
+    });
   };
 
   const handleCardStatusFilter = (targetStatus: string) => {
@@ -1667,7 +1611,7 @@ export default function AuthorityDashboard() {
                       <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#BBF7D0] text-xs space-y-1">
                         <div className="flex items-center gap-1.5 font-semibold text-[#0E8A4E]">
                           <ShieldCheck className="w-4 h-4" />
-                          <span>3-Gate RVE Verified</span>
+                          <span>{issue.resolutionAiAudit?.finalOutcome === 'Verified' ? '3-Gate RVE Verified' : 'Resolved complaint'}</span>
                         </div>
                         <p className="text-[11px] text-[#475569]">
                           Resolved by {issue.resolvedBy || 'Municipal Official'}
@@ -1687,7 +1631,7 @@ export default function AuthorityDashboard() {
                         )}
                         {(issue.status === 'Submitted' ||
                           issue.status === 'Assigned' ||
-                          issue.status === 'Acknowledged') && (
+                          issue.status === 'Acknowledged' || (issue.status === 'Rejected' && !issue.manualReviewQueue)) && (
                           <button
                             type="button"
                             onClick={() => transitionIssueStatus(issue, 'In Progress')}
@@ -1699,16 +1643,17 @@ export default function AuthorityDashboard() {
                         )}
                         {(issue.status === 'Rejected' || issue.status === 'Resolution Failed') && (
                           <div className="p-2.5 rounded-lg bg-[#FEF2F2] border border-[#FCA5A5] text-[11px] text-[#DC2626] font-medium">
-                            Previous RVE failed ({issue.resolutionAiAudit?.failureGate || 'Audit'}). Record a fresh 30s on-site video.
+                            Previous RVE failed ({issue.resolutionAiAudit?.failureGate || 'Audit'}). {issue.manualReviewQueue ? 'Await admin manual review.' : 'Mark work in progress before re-recording.'}
                           </div>
                         )}
                         <button
                           type="button"
                           onClick={() => openResolutionStudio(issue)}
+                          disabled={issue.status !== 'In Progress' || !!issue.manualReviewQueue}
                           className="w-full py-2.5 bg-[#15427B] hover:bg-[#0F2F5A] text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors"
                         >
                           <Video className="w-4 h-4" />
-                          <span>Resolve Issue (30s Live Video)</span>
+                          <span>{issue.status === 'In Progress' ? 'Resolve Issue (30s Live Video)' : 'Start work before recording'}</span>
                         </button>
                       </>
                     )}
@@ -1732,7 +1677,7 @@ export default function AuthorityDashboard() {
                           className="text-xs font-semibold text-[#DC2626] hover:text-[#B91C1C] hover:bg-[#FEF2F2] px-2.5 py-1.5 rounded-lg border border-[#FCA5A5] inline-flex items-center gap-1.5 transition-colors"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
+                          <span>Archive</span>
                         </button>
                       )}
                     </div>
@@ -1873,11 +1818,12 @@ export default function AuthorityDashboard() {
                     className="px-4 py-2 bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#DC2626] border border-[#FCA5A5] text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete Resolved Report</span>
+                    <span>Archive Resolved Report</span>
                   </button>
                 ) : (
                   <button
                     type="button"
+                    disabled={selectedIssue.status !== 'In Progress' || !!selectedIssue.manualReviewQueue}
                     onClick={() => {
                       const issue = selectedIssue;
                       setInspectModalOpen(false);
@@ -1886,7 +1832,7 @@ export default function AuthorityDashboard() {
                     className="px-4 py-2 bg-[#15427B] hover:bg-[#0F2F5A] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5"
                   >
                     <Video className="w-3.5 h-3.5" />
-                    <span>Open 30s Resolution Studio</span>
+                    <span>{selectedIssue.status === 'In Progress' && !selectedIssue.manualReviewQueue ? 'Open 30s Resolution Studio' : 'Recording unavailable until work is in progress'}</span>
                   </button>
                 )}
               </div>
@@ -2221,7 +2167,7 @@ export default function AuthorityDashboard() {
                           <button
                             type="button"
                             onClick={start30SecRecording}
-                            disabled={!isGeofenceReady}
+                            disabled={!isGeofenceReady || startingRecording}
                             className={`w-full sm:w-auto px-5 py-2.5 text-xs font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors ${
                               isGeofenceReady
                                 ? 'bg-[#15427B] hover:bg-[#0F2F5A] text-white'
@@ -2279,7 +2225,7 @@ export default function AuthorityDashboard() {
                       <CheckCircle2 className="w-5 h-5 text-[#0E8A4E]" />
                       <div>
                         <h4 className="text-xs font-bold text-[#13345D]">30-Second Video Recording Captured</h4>
-                        <p className="text-[11px] text-[#64748B]">Camera turned off automatically · Keyframes tagged with live timestamp &amp; GPS</p>
+                        <p className="text-[11px] text-[#64748B]">Camera turned off automatically · Local preview only · The server independently extracts and checks video frames</p>
                       </div>
                     </div>
 
@@ -2336,7 +2282,7 @@ export default function AuthorityDashboard() {
                           >
                             {aiAuditResult.isAuthentic && aiAuditResult.visualResolutionMatch
                               ? 'AI Verification Passed: Issue Resolved!'
-                              : 'AI Verification Failed: Incomplete or Invalid Proof'}
+                              : 'AI Verification Rejected: Sent for Admin Review'}
                           </h5>
 
                           <p className="text-[#475569] leading-relaxed">{aiAuditResult.verificationSummary}</p>
@@ -2373,7 +2319,7 @@ export default function AuthorityDashboard() {
 
                   <button
                     type="button"
-                    disabled={verifyingWithAi || updatingFirestore}
+                    disabled={verifyingWithAi || updatingFirestore || !!aiAuditResult}
                     onClick={handleVerifyResolution}
                     className="w-full py-2.5 bg-[#15427B] hover:bg-[#0F2F5A] text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
                   >
@@ -2417,7 +2363,7 @@ export default function AuthorityDashboard() {
                 <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <span className="text-[11px] font-bold text-[#15427B] uppercase tracking-wider block">Government Security 2FA</span>
+                <span className="text-[11px] font-bold text-[#15427B] uppercase tracking-wider block">Government Security Re-authentication</span>
                 <h3 className="text-base font-bold text-[#13345D]">Municipal Security Verification</h3>
               </div>
             </div>
@@ -2430,10 +2376,9 @@ export default function AuthorityDashboard() {
             <form onSubmit={handleVerifyPinAndExecute} className="space-y-4">
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <label className="font-semibold text-[#13345D]">Enter your six-digit municipal security PIN</label>
-                  <span className="text-[11px] font-mono text-[#64748B]">PIN: {DEFAULT_PIN_AUTHORITY}</span>
+                  <label className="font-semibold text-[#13345D]">Confirm your account password</label>
                 </div>
-                <PinBoxInput value={pinInput} onChange={setPinInput} autoFocus idPrefix="authority-pin" />
+                <input id="authority-password" type="password" autoComplete="current-password" required value={pinInput} onChange={e => setPinInput(e.target.value)} autoFocus className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs text-[#13345D] focus:border-[#15427B] outline-none" />
               </div>
 
               {pinError && (
@@ -2487,7 +2432,7 @@ export default function AuthorityDashboard() {
               </div>
               <div>
                 <span className="text-[11px] font-bold text-[#DC2626] uppercase tracking-wider block">
-                  Delete Resolved Record
+                  Archive Resolved Record
                 </span>
                 <h3 className="text-base font-bold text-[#13345D]">Remove AI Resolved Report?</h3>
               </div>
@@ -2500,7 +2445,7 @@ export default function AuthorityDashboard() {
               </div>
               <p className="font-semibold text-[#13345D]">{deleteConfirmIssue.title}</p>
               <p className="text-[#475569] leading-relaxed">
-                This report has already been marked as AI Resolved. Confirming will permanently remove it from the municipal incident queue.
+                This report has already been marked as AI Resolved. Confirming will hide it from the municipal incident queue while preserving the original record and evidence.
               </p>
             </div>
 
@@ -2522,12 +2467,12 @@ export default function AuthorityDashboard() {
                 {deletingIssue ? (
                   <>
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Deleting...</span>
+                    <span>Archiving...</span>
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Confirm Delete</span>
+                    <span>Confirm Archive</span>
                   </>
                 )}
               </button>

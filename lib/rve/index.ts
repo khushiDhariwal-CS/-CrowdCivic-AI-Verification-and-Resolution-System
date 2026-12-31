@@ -4,6 +4,9 @@ import { promisify } from 'util';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import { createHash } from 'crypto';
+import sharp from 'sharp';
+import { calculateHaversineMeters, decodeImageBytes } from '../duplicates';
 import {
   RepairQuality,
   RFDETRDetection,
@@ -16,102 +19,96 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-function calculateHaversineMeters(
-  lat1?: number | null,
-  lon1?: number | null,
-  lat2?: number | null,
-  lon2?: number | null
-): number {
-  if (
-    lat1 === null || lat1 === undefined ||
-    lon1 === null || lon1 === undefined ||
-    lat2 === null || lat2 === undefined ||
-    lon2 === null || lon2 === undefined ||
-    Number.isNaN(Number(lat1)) || Number.isNaN(Number(lon1)) ||
-    Number.isNaN(Number(lat2)) || Number.isNaN(Number(lon2))
-  ) {
-    return Infinity;
-  }
-  const R = 6371000;
-  const radLat1 = (Number(lat1) * Math.PI) / 180;
-  const radLat2 = (Number(lat2) * Math.PI) / 180;
-  const dLat = ((Number(lat2) - Number(lat1)) * Math.PI) / 180;
-  const dLon = ((Number(lon2) - Number(lon1)) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(radLat1) * Math.cos(radLat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c);
+function boundedPositive(value: unknown, fallback: number, max: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 && n <= max ? n : fallback;
 }
-
-export const DEFAULT_RVE_GEOFENCE_MAX_METERS = Number(
-  process.env.RVE_GEOFENCE_MAX_METERS || 20
-);
-export const DEFAULT_RVE_TIMESTAMP_TOLERANCE_SECONDS = Number(
-  process.env.RVE_TIMESTAMP_TOLERANCE_SECONDS || 300
-);
+export const DEFAULT_RVE_GEOFENCE_MAX_METERS = boundedPositive(process.env.RVE_GEOFENCE_MAX_METERS, 20, 20);
+export const DEFAULT_RVE_TIMESTAMP_TOLERANCE_SECONDS = boundedPositive(process.env.RVE_TIMESTAMP_TOLERANCE_SECONDS, 300, 300);
 const MIN_REQUIRED_KEYFRAMES = 3;
 const VALID_REPAIR_QUALITIES: RepairQuality[] = ['Excellent', 'Good', 'Partial', 'Poor'];
 
 /**
  * Extracts representative keyframes from an uploaded 30-second video buffer using /usr/bin/ffmpeg.
  */
+export const MAX_RVE_VIDEO_BYTES = 12 * 1024 * 1024;
+export function validRveDuration(value: unknown): value is number {
+  // Browser encoders/timers may differ slightly from 30s; anything substantially
+  // shorter or longer is sent to human review, not treated as a successful capture.
+  return typeof value === 'number' && Number.isFinite(value) && value >= 29 && value <= 35;
+}
+
 export async function extractKeyframesFromVideoBuffer(
   videoBuffer: Buffer,
-  filename = 'resolution.webm',
+  _filename = 'resolution.webm',
   targetCount = 6
-): Promise<{ ok: boolean; framesBase64: string[]; error?: string }> {
-  if (!videoBuffer || videoBuffer.length === 0) {
-    return { ok: false, framesBase64: [], error: 'Uploaded resolution video is empty.' };
+): Promise<{ ok: boolean; framesBase64: string[]; durationSeconds?: number; error?: string }> {
+  if (!Buffer.isBuffer(videoBuffer) || videoBuffer.length < 12 || videoBuffer.length > MAX_RVE_VIDEO_BYTES) {
+    return { ok: false, framesBase64: [], error: 'Resolution video is empty or exceeds the verification size limit.' };
   }
-
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rve-frames-'));
-  const ext = path.extname(filename) || '.webm';
-  const inputPath = path.join(tmpDir, `input${ext}`);
-  const outPattern = path.join(tmpDir, 'frame-%02d.jpg');
-
+  // Recognize expected video container signatures before invoking the decoder;
+  // do not let a submitted filename choose arbitrary formats/protocols.
+  const webm = videoBuffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  const mp4 = videoBuffer.toString('ascii', 4, 8) === 'ftyp';
+  if (!webm && !mp4) return { ok: false, framesBase64: [], error: 'Unsupported resolution video container.' };
+  const format = webm ? 'matroska' : 'mov';
+  const target = Math.min(6, Math.max(3, Number.isFinite(targetCount) ? Math.floor(targetCount) : 6));
+  let tmpDir: string | undefined;
   try {
-    await fs.writeFile(inputPath, videoBuffer);
-
-    // Extract roughly 1 frame every 5s (0.2 fps) up to targetCount frames; fallback to fps=1 for short clips
-    try {
-      await execFileAsync(
-        'ffmpeg',
-        ['-nostdin', '-y', '-i', inputPath, '-vf', 'fps=0.2,scale=512:-1', '-vframes', String(targetCount), '-q:v', '5', outPattern],
-        { timeout: 8000 }
-      );
-    } catch {
-      await execFileAsync(
-        'ffmpeg',
-        ['-nostdin', '-y', '-i', inputPath, '-vf', 'fps=1,scale=512:-1', '-vframes', String(targetCount), '-q:v', '5', outPattern],
-        { timeout: 6000 }
-      );
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rve-frames-'));
+    const inputPath = path.join(tmpDir, webm ? 'input.webm' : 'input.mp4');
+    const outPattern = path.join(tmpDir, 'frame-%02d.jpg');
+    await fs.writeFile(inputPath, videoBuffer, { mode: 0o600 });
+    const { stdout: probe } = await execFileAsync('ffprobe', [
+      '-v', 'error', '-protocol_whitelist', 'file', '-f', format,
+      '-select_streams', 'v:0', '-show_entries', 'stream=width,height:packet=pts_time,duration_time',
+      '-show_packets', '-of', 'json', inputPath,
+    ], { timeout: 8000, maxBuffer: 4 * 1024 * 1024 });
+    const parsed = JSON.parse(probe);
+    const stream = parsed.streams?.[0];
+    if (!(stream?.width > 0 && stream?.height > 0 && stream.width * stream.height <= 8_294_400)) {
+      return { ok: false, framesBase64: [], error: 'Video dimensions are missing or excessive.' };
     }
-
-    const files = (await fs.readdir(tmpDir))
-      .filter((f) => f.startsWith('frame-') && f.endsWith('.jpg'))
-      .sort();
-
-    if (files.length === 0) {
-      return { ok: false, framesBase64: [], error: 'FFmpeg could not extract keyframes from uploaded video.' };
+    // Browser-generated WebM files may omit container duration. Use actual video
+    // packet timestamps instead, not client metadata or a claimed duration.
+    let first = Infinity;
+    let last = -Infinity;
+    for (const packet of parsed.packets || []) {
+      const pts = Number(packet.pts_time);
+      const duration = Number(packet.duration_time);
+      if (!Number.isFinite(pts)) continue;
+      first = Math.min(first, pts);
+      last = Math.max(last, pts + (Number.isFinite(duration) && duration > 0 ? duration : 0));
     }
-
-    const framesBase64: string[] = [];
-    for (const f of files) {
-      const buf = await fs.readFile(path.join(tmpDir, f));
-      framesBase64.push(buf.toString('base64'));
-    }
-
-    return { ok: true, framesBase64 };
-  } catch (err: any) {
-    return {
-      ok: false,
-      framesBase64: [],
-      error: `Video keyframe extraction failed: ${err?.message || String(err)}`,
-    };
+    const durationSeconds = last - first;
+    if (!validRveDuration(durationSeconds)) return { ok: false, framesBase64: [], error: 'Video must contain approximately 30 seconds of recorded evidence.' };
+    // No fallback that accepts a shorter recording or caller-supplied keyframes.
+    await execFileAsync('ffmpeg', [
+      '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file', '-f', format,
+      '-threads', '2', '-i', inputPath, '-map', '0:v:0', '-vf', 'fps=0.2,scale=512:-1',
+      '-vframes', String(target), '-q:v', '5', outPattern,
+    ], { timeout: 15000, maxBuffer: 1024 * 1024 });
+    const files = (await fs.readdir(tmpDir)).filter(f => /^frame-\d+\.jpg$/.test(f)).sort();
+    const framesBase64 = await Promise.all(files.map(async f => (await fs.readFile(path.join(tmpDir!, f))).toString('base64')));
+    if (framesBase64.length < MIN_REQUIRED_KEYFRAMES) return { ok: false, framesBase64: [], durationSeconds, error: 'Insufficient decoded video keyframes.' };
+    return { ok: true, framesBase64, durationSeconds };
+  } catch {
+    return { ok: false, framesBase64: [], error: 'Server could not safely decode the uploaded video; manual review is required.' };
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/** Validate actual decoded pixels rather than trusting MIME, base64 strings, or repeat counts. */
+async function canonicalImage(input?: string | null): Promise<{ jpeg: string; fingerprint: string } | null> {
+  const bytes = input ? decodeImageBytes(input) : null;
+  if (!bytes) return null;
+  try {
+    const image = sharp(bytes, { limitInputPixels: 12_000_000, failOn: 'error' }).rotate().removeAlpha().resize(800, 800, { fit: 'inside', withoutEnlargement: true });
+    const jpeg = await image.clone().jpeg({ quality: 85 }).toBuffer();
+    const pixels = await image.resize(64, 64, { fit: 'fill' }).raw().toBuffer();
+    return { jpeg: jpeg.toString('base64'), fingerprint: createHash('sha256').update(pixels).digest('hex') };
+  } catch { return null; }
 }
 
 /**
@@ -123,8 +120,9 @@ export function runGate1Geofence(params: {
   complaintLat?: number | null;
   complaintLon?: number | null;
   maxMeters?: number;
+  authorityAccuracyMeters?: number | null;
 }): RVEGate1Result {
-  const thresholdMeters = params.maxMeters ?? DEFAULT_RVE_GEOFENCE_MAX_METERS;
+  const thresholdMeters = boundedPositive(params.maxMeters, DEFAULT_RVE_GEOFENCE_MAX_METERS, 20);
   const distanceMeters = calculateHaversineMeters(
     params.authorityLat,
     params.authorityLon,
@@ -143,7 +141,9 @@ export function runGate1Geofence(params: {
     };
   }
 
-  const passed = distanceMeters <= thresholdMeters;
+  const accuracy = params.authorityAccuracyMeters;
+  const validAccuracy = accuracy === undefined || accuracy === null || (Number.isFinite(accuracy) && accuracy >= 0 && distanceMeters + accuracy <= thresholdMeters);
+  const passed = distanceMeters <= thresholdMeters && validAccuracy;
   return {
     gateNumber: 1,
     name: 'GPS Geofencing',
@@ -151,8 +151,8 @@ export function runGate1Geofence(params: {
     distanceMeters,
     thresholdMeters,
     reason: passed
-      ? `PASS: Authority GPS is ${distanceMeters}m from complaint site (within ${thresholdMeters}m geofence).`
-      : `FAIL: Authority GPS is ${distanceMeters}m away, exceeding the strict ${thresholdMeters}m geofence limit.`,
+      ? `PASS: Authority GPS is ${distanceMeters.toFixed(2)}m from complaint site (within ${thresholdMeters}m geofence).`
+      : `FAIL: Authority GPS distance ${distanceMeters.toFixed(2)}m or reported uncertainty exceeds the strict ${thresholdMeters}m geofence limit.`,
   };
 }
 
@@ -165,7 +165,7 @@ export function runGate2Timestamp(params: {
   frameCount: number;
   toleranceSeconds?: number;
 }): RVEGate2Result {
-  const toleranceSeconds = params.toleranceSeconds ?? DEFAULT_RVE_TIMESTAMP_TOLERANCE_SECONDS;
+  const toleranceSeconds = boundedPositive(params.toleranceSeconds, DEFAULT_RVE_TIMESTAMP_TOLERANCE_SECONDS, 300);
 
   if (!params.videoTimestamp || typeof params.videoTimestamp !== 'string') {
     return {
@@ -202,8 +202,8 @@ export function runGate2Timestamp(params: {
     };
   }
 
-  const driftSeconds = Math.round(Math.abs(serverMs - clientMs) / 1000);
-  const withinTolerance = driftSeconds <= toleranceSeconds;
+  const driftSeconds = Math.abs(serverMs - clientMs) / 1000;
+  const withinTolerance = clientMs <= serverMs && driftSeconds <= toleranceSeconds;
   const hasKeyframes = params.frameCount >= MIN_REQUIRED_KEYFRAMES;
 
   if (!withinTolerance) {
@@ -277,6 +277,7 @@ export function parseAndValidateGate3Payload(rawText: string): {
     }
 
     if (
+      !Number.isFinite(parsed.location_match_confidence) || !Number.isFinite(parsed.frame_confidence) ||
       parsed.location_match_confidence < 0 ||
       parsed.location_match_confidence > 1 ||
       parsed.frame_confidence < 0 ||
@@ -363,7 +364,7 @@ export async function defaultGeminiGate3Caller(params: {
 
   const ai = new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { timeout: 25000, headers: { 'User-Agent': 'aistudio-build' } },
   });
 
   const mediaParts: any[] = [];
@@ -397,9 +398,7 @@ export async function defaultGeminiGate3Caller(params: {
     }
   }
 
-  const GEMINI_TIMEOUT_MS = 25000;
-  const response = await Promise.race([
-    ai.models.generateContent({
+  const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents: { parts: [...mediaParts, { text: params.prompt }] },
       config: {
@@ -427,11 +426,7 @@ export async function defaultGeminiGate3Caller(params: {
           ],
         },
       },
-    }),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Gemini 2.5 Flash verification timed out after 25 seconds.')), GEMINI_TIMEOUT_MS)
-    ),
-  ]);
+    });
 
   if (!response?.text) {
     throw new Error('Gemini 2.5 Flash returned an empty response.');
@@ -449,10 +444,13 @@ export interface ExecuteRVEInput {
   originalDetections?: RFDETRDetection[];
   detectedDefectClass?: string;
   complaintLocation: { latitude?: number | null; longitude?: number | null; address?: string };
-  authorityLocation: { latitude?: number | null; longitude?: number | null; address?: string };
+  authorityLocation: { latitude?: number | null; longitude?: number | null; address?: string; accuracy?: number | null };
   videoTimestamp?: string | null;
   serverTimestampIso?: string;
   keyframesBase64: string[];
+  /** Set ONLY from the server decoder, never from client metadata. */
+  framesDerivedFromVideo?: boolean;
+  videoDurationSeconds?: number;
   geofenceMaxMeters?: number;
   timestampToleranceSeconds?: number;
   gate3Caller?: Gate3ModelCaller;
@@ -502,6 +500,7 @@ export async function executeRVE(input: ExecuteRVEInput): Promise<RVEResult> {
     complaintLat: input.complaintLocation.latitude,
     complaintLon: input.complaintLocation.longitude,
     maxMeters: input.geofenceMaxMeters,
+    authorityAccuracyMeters: input.authorityLocation.accuracy,
   });
 
   if (!gate1.passed) {
@@ -528,6 +527,26 @@ export async function executeRVE(input: ExecuteRVEInput): Promise<RVEResult> {
     toleranceSeconds: input.timestampToleranceSeconds,
   });
 
+  let verifiedOriginal: Awaited<ReturnType<typeof canonicalImage>> = null;
+  const verifiedFrames: string[] = [];
+  if (gate2.passed) {
+    if (input.framesDerivedFromVideo === true && validRveDuration(input.videoDurationSeconds) && input.keyframesBase64.length <= 6) {
+      verifiedOriginal = await canonicalImage(input.originalImageBase64);
+      const fingerprints = new Set<string>();
+      for (const frame of input.keyframesBase64) {
+        const validated = await canonicalImage(frame);
+        if (validated && validated.fingerprint !== verifiedOriginal?.fingerprint && !fingerprints.has(validated.fingerprint)) {
+          fingerprints.add(validated.fingerprint);
+          verifiedFrames.push(validated.jpeg);
+        }
+      }
+    }
+    if (!verifiedOriginal || verifiedFrames.length < MIN_REQUIRED_KEYFRAMES) {
+      gate2.passed = false;
+      gate2.potentiallyTamperedEvidence = true;
+      gate2.reason = 'FAIL: Original image and at least three distinct server-decoded keyframes from an approximately 30-second video are required. Manual review is required.';
+    }
+  }
   if (!gate2.passed) {
     return {
       finalOutcome: 'Rejected',
@@ -585,8 +604,8 @@ STRICT INSTRUCTIONS:
     const caller = input.gate3Caller ?? defaultGeminiGate3Caller;
     const rawJson = await caller({
       prompt,
-      originalImageBase64: input.originalImageBase64,
-      keyframesBase64: input.keyframesBase64,
+      originalImageBase64: verifiedOriginal!.jpeg,
+      keyframesBase64: verifiedFrames,
     });
 
     const validation = parseAndValidateGate3Payload(rawJson);

@@ -1,177 +1,75 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, verifyBearerIdToken } from '@/lib/firebase-admin';
-import { db } from '@/lib/firebase';
-import { doc, getDoc, updateDoc, collection, addDoc } from 'firebase/firestore';
-import { DEFAULT_PIN_ADMIN } from '@/lib/audit';
+import { NextResponse } from 'next/server';
+import { apiError, assertActorRole, HttpError, readId, readJson, readText, requireActor, requireRecentAuth } from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Executive Admin Manual Verification Queue Decision API (Phase 7 & 11)
- * Reviews RVE-rejected submissions with Admin PIN 2FA enforcement.
- */
-export async function POST(req: NextRequest) {
+export async function POST(req: Request) {
   try {
-    const serverTimestamp = new Date().toISOString();
-    const body = await req.json();
-    const {
-      queueItemId,
-      complaintId,
-      decision, // 'approve' | 'reject_rework'
-      reviewNotes,
-      adminPin,
-      adminUid,
-      adminEmail,
-    } = body as {
-      queueItemId: string;
-      complaintId: string;
-      decision: 'approve' | 'reject_rework';
-      reviewNotes?: string;
-      adminPin: string;
-      adminUid?: string;
-      adminEmail?: string;
-    };
-
-    if (!queueItemId || !complaintId || !['approve', 'reject_rework'].includes(decision)) {
-      return NextResponse.json(
-        { success: false, error: 'queueItemId, complaintId, and valid decision are required.' },
-        { status: 400 }
-      );
-    }
-
-    if ((adminPin || '').trim() !== DEFAULT_PIN_ADMIN) {
-      return NextResponse.json(
-        { success: false, error: 'Invalid Executive Admin 2FA Security PIN.' },
-        { status: 403 }
-      );
-    }
-
-    const authCheck = await verifyBearerIdToken(req.headers.get('authorization'));
-    const effectiveUid = authCheck.decoded?.uid || adminUid || 'admin_user';
-    const effectiveEmail = authCheck.decoded?.email || adminEmail || 'admin@crowdcivic.org';
-
-    let issueData: any = null;
-    try {
-      const snap = await getAdminDb().collection('issues').doc(complaintId).get();
-      if (snap.exists) issueData = snap.data();
-    } catch {
-      const snap = await getDoc(doc(db, 'issues', complaintId));
-      if (snap.exists()) issueData = snap.data();
-    }
-
-    const previousStatus = issueData?.status || 'Rejected';
-    const ticketId = issueData?.ticketId || complaintId;
-    const isApproved = decision === 'approve';
-    const newStatus = isApproved ? 'Resolved' : 'In Progress';
-
-    const queueUpdate = {
-      reviewStatus: isApproved ? 'Approved by Admin' : 'Returned for Rework',
-      reviewedBy: effectiveEmail,
-      reviewedAt: serverTimestamp,
-      reviewNotes: reviewNotes || '',
-    };
-
-    const issueUpdate: Record<string, any> = {
-      status: newStatus,
-      manualReviewQueue: false,
-      isDisputed: !isApproved,
-      manualReviewDecision: {
-        decision,
-        reviewedBy: effectiveEmail,
-        reviewedAt: serverTimestamp,
-        notes: reviewNotes || '',
-      },
-      updatedAt: serverTimestamp,
-    };
-
-    if (isApproved) {
-      issueUpdate.resolvedAt = serverTimestamp;
-      issueUpdate.resolvedBy = `Admin Override (${effectiveEmail})`;
-    }
-
-    const auditEntry = {
-      timestamp: serverTimestamp,
-      userId: effectiveUid,
-      actorId: effectiveUid,
-      email: effectiveEmail,
-      role: 'admin',
-      actorRole: 'admin',
-      complaintId,
-      ticketId,
-      previousState: previousStatus,
-      newState: newStatus,
-      action: isApproved ? 'ADMIN_MANUAL_REVIEW_APPROVED' : 'ADMIN_MANUAL_REVIEW_REJECTED',
-      portal: 'admin',
-      status: isApproved ? 'SUCCESS' : 'WARNING',
-      details: `Admin ${effectiveEmail} ${
-        isApproved ? 'approved manual verification & closed' : 'rejected submission for rework on'
-      } #${ticketId}. Notes: ${reviewNotes || 'N/A'}`,
-    };
-
-    const notifications: any[] = [
-      {
-        recipientUid: issueData?.assignedAuthorityUid || 'ALL_AUTHORITIES',
-        recipientRole: 'authority',
-        complaintId,
-        ticketId,
-        title: isApproved
-          ? `Manual Review Approved: ${ticketId}`
-          : `Rework Required: ${ticketId}`,
-        message: isApproved
-          ? `Admin approved your resolution submission for ${ticketId}.`
-          : `Admin rejected your RVE submission for ${ticketId}: ${reviewNotes || 'Please capture a clearer 30s on-site verification video.'}`,
-        type: 'MANUAL_REVIEW_DECISION',
-        read: false,
-        createdAt: serverTimestamp,
-      },
-    ];
-
-    if (issueData?.userId) {
-      notifications.push({
-        recipientUid: issueData.userId,
-        recipientRole: 'citizen',
-        complaintId,
-        ticketId,
-        title: isApproved
-          ? `Issue ${ticketId} Resolved After Admin Audit`
-          : `Update on ${ticketId}: Sent Back for Rework`,
-        message: isApproved
-          ? `Executive Admin completed manual verification and closed "${issueData?.title}".`
-          : `Executive Admin reviewed "${issueData?.title}" and requested additional field repair from the municipal team.`,
-        type: 'MANUAL_REVIEW_DECISION',
-        read: false,
-        createdAt: serverTimestamp,
-      });
-    }
-
-    try {
-      const adminDb = getAdminDb();
-      await Promise.all([
-        adminDb.collection('manualVerificationQueue').doc(queueItemId).update(queueUpdate),
-        adminDb.collection('issues').doc(complaintId).update(issueUpdate),
-        adminDb.collection('auditLogs').add(auditEntry),
-        ...notifications.map((n) => adminDb.collection('notifications').add(n)),
-      ]);
-    } catch {
-      await updateDoc(doc(db, 'manualVerificationQueue', queueItemId), queueUpdate);
-      await updateDoc(doc(db, 'issues', complaintId), issueUpdate);
-      await addDoc(collection(db, 'auditLogs'), auditEntry);
-      for (const n of notifications) {
-        await addDoc(collection(db, 'notifications'), n);
+    const actor = await requireActor(req, ['admin']);
+    requireRecentAuth(actor);
+    const body = await readJson(req);
+    const queueItemId = readId(body.queueItemId, 'queueItemId');
+    const complaintId = readId(body.complaintId, 'complaintId');
+    const decision = body.decision;
+    if (decision !== 'approve' && decision !== 'reject_rework') throw new HttpError(400, 'Valid review decision required.');
+    const reviewNotes = readText(body.reviewNotes, 'reviewNotes', 1500, true);
+    const timestamp = new Date().toISOString();
+    const result = await actor.db.runTransaction(async tx => {
+      await assertActorRole(tx, actor, ['admin']);
+      const issueRef = actor.db.collection('issues').doc(complaintId);
+      const queueRef = actor.db.collection('manualVerificationQueue').doc(queueItemId);
+      const [issueSnap, queueSnap] = await Promise.all([tx.get(issueRef), tx.get(queueRef)]);
+      const issue = issueSnap.data();
+      const queue = queueSnap.data();
+      if (!issueSnap.exists || !queueSnap.exists || !issue || !queue) throw new HttpError(404, 'Complaint or review record not found.');
+      if (queue.complaintId !== complaintId || queue.reviewStatus !== 'Pending Review' ||
+        !['Rejected', 'Under Verification'].includes(issue.status) || issue.manualReviewQueue !== true ||
+        issue.archivedAt || (issue.manualQueueItemId && issue.manualQueueItemId !== queueItemId) ||
+        queue.authorityUid !== issue.assignedAuthorityUid) {
+        throw new HttpError(409, 'This review is no longer pending for the specified complaint.');
       }
-    }
-
-    return NextResponse.json({
-      success: true,
-      complaintId,
-      newStatus,
-      reviewStatus: queueUpdate.reviewStatus,
+      // Require the server-generated queue linkage; legacy client-authored records need fresh verification.
+      if (issue.manualQueueItemId !== queueItemId) throw new HttpError(409, 'Legacy review must be resubmitted using the trusted verification workflow.');
+      const approved = decision === 'approve';
+      const newStatus = approved ? 'Resolved' : 'In Progress';
+      const reviewStatus = approved ? 'Approved by Admin' : 'Returned for Rework';
+      const ticketId = String(issue.ticketId || complaintId);
+      const issueUpdate: Record<string, unknown> = {
+        status: newStatus, manualReviewQueue: false, manualQueueItemId: null,
+        isDisputed: !approved, updatedAt: timestamp,
+        manualReviewDecision: { decision, reviewedBy: actor.email, reviewedAt: timestamp, notes: reviewNotes },
+        statusHistory: [
+          ...(Array.isArray(issue.statusHistory) ? issue.statusHistory.slice(-99) : []),
+          { previousStatus: issue.status, newStatus, actorUid: actor.uid, actorEmail: actor.email, actorRole: actor.role, notes: reviewNotes, timestamp },
+        ],
+      };
+      if (approved) {
+        issueUpdate.resolvedAt = timestamp;
+        issueUpdate.resolvedBy = 'Admin Override (' + actor.email + ')';
+      }
+      tx.update(queueRef, { reviewStatus, reviewedBy: actor.email, reviewedByUid: actor.uid, reviewedAt: timestamp, reviewNotes });
+      tx.update(issueRef, issueUpdate);
+      tx.create(actor.db.collection('auditLogs').doc(), {
+        timestamp, userId: actor.uid, actorId: actor.uid, email: actor.email, role: 'admin', actorRole: 'admin',
+        complaintId, ticketId, previousState: issue.status, newState: newStatus,
+        action: approved ? 'ADMIN_MANUAL_REVIEW_APPROVED' : 'ADMIN_MANUAL_REVIEW_REJECTED',
+        portal: 'admin', status: approved ? 'SUCCESS' : 'WARNING',
+        details: reviewNotes,
+      });
+      const recipients = [{ uid: issue.assignedAuthorityUid, role: 'authority' }, { uid: issue.userId, role: 'citizen' }];
+      for (const recipient of recipients) {
+        if (typeof recipient.uid !== 'string' || !recipient.uid) continue;
+        tx.create(actor.db.collection('notifications').doc(), {
+          recipientUid: recipient.uid, recipientRole: recipient.role, complaintId, ticketId,
+          title: approved ? 'Manual Review Approved: ' + ticketId : 'Rework Required: ' + ticketId,
+          message: approved ? 'Admin completed manual verification.' : 'Admin requested additional repair work.',
+          type: 'MANUAL_REVIEW_DECISION', read: false, createdAt: timestamp,
+        });
+      }
+      return { complaintId, newStatus, reviewStatus };
     });
-  } catch (err: any) {
-    console.error('Error in /api/admin/manual-review:', err);
-    return NextResponse.json(
-      { success: false, error: err?.message || 'Failed processing manual verification review.' },
-      { status: 500 }
-    );
+    return NextResponse.json({ success: true, ...result });
+  } catch (error: unknown) {
+    return apiError(error);
   }
 }

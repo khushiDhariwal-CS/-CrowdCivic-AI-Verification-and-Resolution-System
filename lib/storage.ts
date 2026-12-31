@@ -1,114 +1,40 @@
-import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { app } from './firebase';
+import { authHeaders } from './client-auth';
 
-/**
- * Firebase Storage Layer (Phase 9)
- * Strictly separates citizen complaint photographs and authority resolution videos:
- *   - Citizen photos: complaints/{complaintId}/{filename}
- *   - Authority 30s resolution videos: resolutions/{complaintId}/{filename}
- *
- * Includes bounded retry & timeout protection so unavailable/unprovisioned
- * Storage buckets fail fast instead of stalling for Firebase's default 10-minute retry window.
- */
+// No client-created Firebase download URLs or writes. Storage cannot check roles
+// in the named Firestore database; the trusted server authorizes each request.
+const PRIVATE_IMAGE = 'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22320%22%20height=%22180%22%3E%3Crect%20width=%22320%22%20height=%22180%22%20fill=%22%23e2e8f0%22/%3E%3Ctext%20x=%22160%22%20y=%2290%22%20text-anchor=%22middle%22%20fill=%22%23475569%22%20font-size=%2214%22%3EPrivate%20evidence%3C/text%3E%3C/svg%3E';
 
-const STORAGE_UPLOAD_TIMEOUT_MS = 6000;
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
+export async function getEvidenceUrl(issueId: string, kind: 'image' | 'video'): Promise<string> {
+  const response = await fetch('/api/complaints/evidence?' + new URLSearchParams({ issueId, kind }), {
+    cache: 'no-store', headers: await authHeaders(),
+  });
+  if (!response.ok) throw new Error('Authorized evidence unavailable.');
+  const blob = await response.blob();
+  if (kind === 'video') return URL.createObjectURL(blob);
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Evidence preview unavailable.'));
+    reader.readAsDataURL(blob);
   });
 }
 
-function getBoundedStorage() {
-  const storage: any = getStorage(app);
-  if (storage && typeof storage === 'object') {
-    try {
-      storage.maxUploadRetryTime = 5000;
-      storage.maxOperationRetryTime = 5000;
-    } catch {
-      // Ignore on mocked/read-only storage instances
-    }
-  }
-  return storage;
+export async function hydrateIssueEvidence<T extends { id: string; imageUrl?: string | null; imageStoragePath?: string }>(issue: T): Promise<T> {
+  const clean = { ...issue } as T & { resolutionProofUrl?: string; resolutionVideoUrl?: string };
+  if (clean.resolutionProofUrl && !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(clean.resolutionProofUrl)) delete clean.resolutionProofUrl;
+  delete clean.resolutionVideoUrl;
+  issue = clean;
+  if (typeof issue.imageUrl === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(issue.imageUrl)) return issue;
+  // Never expose old public URLs. Legacy records must be migrated to an owner-bound path.
+  const imageUrl = issue.imageStoragePath ? await getEvidenceUrl(issue.id, 'image').catch(() => PRIVATE_IMAGE) : PRIVATE_IMAGE;
+  return { ...issue, imageUrl };
 }
 
-export function dataUrlToBlob(dataUrl: string): Blob {
-  const parts = dataUrl.split(',');
-  const mimeMatch = parts[0]?.match(/:(.*?);/);
-  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-  const binary = atob(parts[1] || '');
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mime });
+// Deprecated compatibility wrappers. Tests/assertions can verify explicit rejection;
+// callers must use authenticated server upload/report routes instead.
+export async function uploadComplaintImageToStorage(_input: { complaintId: string; imageDataUrl: string }): Promise<{ ok: false; error: string }> {
+  return { ok: false, error: 'Direct client uploads are disabled; use the authenticated report API.' };
 }
-
-export async function uploadComplaintImageToStorage(params: {
-  complaintId: string;
-  imageDataUrl: string;
-}): Promise<{ ok: boolean; url?: string; storagePath?: string; error?: string }> {
-  try {
-    const storage = getBoundedStorage();
-    const blob = dataUrlToBlob(params.imageDataUrl);
-    const storagePath = `complaints/${params.complaintId}/evidence_${Date.now()}.jpg`;
-    const storageRef = ref(storage, storagePath);
-    await withTimeout(
-      uploadBytes(storageRef, blob, { contentType: blob.type || 'image/jpeg' }),
-      STORAGE_UPLOAD_TIMEOUT_MS,
-      'Firebase Storage image upload timed out.'
-    );
-    const url = await withTimeout(
-      getDownloadURL(storageRef),
-      STORAGE_UPLOAD_TIMEOUT_MS,
-      'Firebase Storage URL fetch timed out.'
-    );
-    return { ok: true, url, storagePath };
-  } catch (err: any) {
-    return {
-      ok: false,
-      error: err?.message || 'Firebase Storage upload failed for citizen complaint photograph.',
-    };
-  }
-}
-
-export async function uploadResolutionVideoToStorage(params: {
-  complaintId: string;
-  videoBlob: Blob;
-  authorityUid: string;
-}): Promise<{ ok: boolean; url?: string; storagePath?: string; error?: string }> {
-  try {
-    const storage = getBoundedStorage();
-    const storagePath = `resolutions/${params.complaintId}/resolution_${params.authorityUid}_${Date.now()}.webm`;
-    const storageRef = ref(storage, storagePath);
-    await withTimeout(
-      uploadBytes(storageRef, params.videoBlob, {
-        contentType: params.videoBlob.type || 'video/webm',
-      }),
-      STORAGE_UPLOAD_TIMEOUT_MS,
-      'Firebase Storage video upload timed out.'
-    );
-    const url = await withTimeout(
-      getDownloadURL(storageRef),
-      STORAGE_UPLOAD_TIMEOUT_MS,
-      'Firebase Storage video URL fetch timed out.'
-    );
-    return { ok: true, url, storagePath };
-  } catch (err: any) {
-    return {
-      ok: false,
-      error: err?.message || 'Firebase Storage upload failed for authority resolution video.',
-    };
-  }
+export async function uploadResolutionVideoToStorage(_input: { complaintId: string; videoBlob: Blob; authorityUid: string }): Promise<{ ok: false; error: string }> {
+  return { ok: false, error: 'Direct client uploads are disabled; use the authenticated resolution API.' };
 }
